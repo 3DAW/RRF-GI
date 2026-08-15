@@ -1,0 +1,71 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D VelocityTexture;
+Texture2D CurrentIndirect;
+Texture2D HistoryIndirect;
+Texture2D HistoryDepth;
+SamplerState LinearClampSampler;
+SamplerState PointClampSampler;
+
+RWTexture2D<float4> OutIndirect;
+
+int2 TextureSize;
+float TemporalAlpha;
+uint bValidHistory;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float4 Current = CurrentIndirect.SampleLevel(PointClampSampler, UV, 0);
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+
+	if (bValidHistory == 0 || DeviceZ <= 0.0 || DeviceZ >= 1.0)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float2 Velocity = VelocityTexture.SampleLevel(PointClampSampler, UV, 0).xy;
+	float2 HistoryUV = UV - Velocity;
+
+	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0))
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float HistoryZ = HistoryDepth.SampleLevel(LinearClampSampler, HistoryUV, 0).r;
+	float DepthDelta = abs(HistoryZ - DeviceZ);
+	float DepthReject = saturate(DepthDelta * 40.0);
+
+	float3 History = HistoryIndirect.SampleLevel(LinearClampSampler, HistoryUV, 0).rgb;
+	float3 MinC = Current.rgb;
+	float3 MaxC = Current.rgb;
+
+	[unroll]
+	for (int y = -1; y <= 1; y++)
+	{
+		[unroll]
+		for (int x = -1; x <= 1; x++)
+		{
+			float2 NeighborUV = UV + float2(x, y) * View.BufferSizeAndInvSize.zw;
+			float3 Neighbor = CurrentIndirect.SampleLevel(PointClampSampler, NeighborUV, 0).rgb;
+			MinC = min(MinC, Neighbor);
+			MaxC = max(MaxC, Neighbor);
+		}
+	}
+
+	History = clamp(History, MinC, MaxC);
+	float Alpha = lerp(TemporalAlpha, 1.0, DepthReject);
+	float3 Filtered = lerp(History, Current.rgb, Alpha);
+	OutIndirect[DispatchThreadId.xy] = float4(Filtered, 1.0);
+}

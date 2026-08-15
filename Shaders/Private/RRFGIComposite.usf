@@ -1,0 +1,21 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D SceneColorTexture;
+Texture2D SceneBaseColorTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+float Intensity;
+
+void MainPS(
+	in noperspective float4 UVAndScreenPos : TEXCOORD0,
+	in float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0)
+{
+	float2 UV = UVAndScreenPos.xy;
+	float3 SceneColor = SceneColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
+	float3 BaseColor = SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
+	float3 Indirect = IndirectTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
+	OutColor = float4(SceneColor + Indirect * BaseColor * Intensity, 1.0);
+}

@@ -1,0 +1,40 @@
+using UnrealBuildTool;
+using System.IO;
+
+public class RRFGI : ModuleRules
+{
+	public RRFGI(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		bUseUnity = false;
+
+		PublicIncludePaths.Add(Path.Combine(ModuleDirectory, "Public"));
+		PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private"));
+
+		PublicDependencyModuleNames.AddRange(new string[]
+		{
+			"Core",
+			"CoreUObject",
+			"Engine",
+			"RenderCore",
+			"RHI",
+			"Renderer",
+			"Projects",
+			"RRFGIShaders"
+		});
+
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"Renderer",
+			"RenderCore",
+			"RHI",
+			"Engine",
+			"DeveloperSettings"
+		});
+
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("UnrealEd");
+		}
+	}
+}

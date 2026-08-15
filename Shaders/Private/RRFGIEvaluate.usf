@@ -1,0 +1,86 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D SceneBaseColorTexture;
+Texture3D IrradianceVolume;
+Texture3D VisibilityVolume;
+SamplerState PointClampSampler;
+SamplerState LinearClampSampler;
+
+RWTexture2D<float4> OutIndirect;
+
+float4 LightBasis[16];
+float3 VolumeWorldMin;
+float3 VolumeWorldSize;
+int2 TextureSize;
+float Intensity;
+uint bHasVolume;
+
+float3 BasisDirection(int Index)
+{
+	const float Phi = 3.14159265 * (3.0 - sqrt(5.0));
+	float Y = 1.0 - (float(Index) / 15.0) * 2.0;
+	float Radius = sqrt(max(0.0, 1.0 - Y * Y));
+	float Theta = Phi * float(Index);
+	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
+}
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 UV = (float2(PixelCoord) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float2 ClipXY = UV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), View.ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - View.PreViewTranslation;
+}
+
+float3 EvaluateResponse(float3 WorldPos, float3 Normal)
+{
+	float3 Indirect = 0;
+
+	[unroll]
+	for (int k = 0; k < 16; k++)
+	{
+		float3 Axis = BasisDirection(k);
+		float Cosine = saturate(dot(Normal, Axis));
+		float3 BasisLight = LightBasis[k].rgb;
+		Indirect += BasisLight * Cosine * (1.0 / 3.14159265);
+	}
+
+	if (bHasVolume > 0)
+	{
+		float3 UVW = (WorldPos - VolumeWorldMin) / VolumeWorldSize;
+		float Inside = all(UVW >= 0.0) && all(UVW <= 1.0) ? 1.0 : 0.0;
+		float3 VolumeIrradiance = IrradianceVolume.SampleLevel(LinearClampSampler, saturate(UVW), 0).rgb;
+		float3 Visibility = VisibilityVolume.SampleLevel(LinearClampSampler, saturate(UVW), 0).rgb * 2.0 - 1.0;
+		float DirectionMatch = saturate(dot(normalize(Visibility + 1e-4), Normal) * 0.5 + 0.5);
+		Indirect = lerp(Indirect, Indirect * 0.35 + VolumeIrradiance * DirectionMatch, Inside);
+	}
+
+	return Indirect * Intensity;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
+	{
+		OutIndirect[DispatchThreadId.xy] = 0;
+		return;
+	}
+
+	float4 GBufferA = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0);
+	float3 Normal = normalize(GBufferA.xyz * 2.0 - 1.0);
+	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
+	float3 Indirect = EvaluateResponse(WorldPos, Normal);
+
+	OutIndirect[DispatchThreadId.xy] = float4(max(Indirect, 0.0), 1.0);
+}

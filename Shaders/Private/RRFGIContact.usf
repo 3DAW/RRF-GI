@@ -1,0 +1,66 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+
+RWTexture2D<float4> OutIndirect;
+
+int2 TextureSize;
+float ContactRadius;
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 UV = (float2(PixelCoord) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float2 ClipXY = UV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), View.ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - View.PreViewTranslation;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float4 Indirect = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
+	{
+		OutIndirect[DispatchThreadId.xy] = 0;
+		return;
+	}
+
+	float3 Normal = normalize(SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0);
+	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
+
+	const int2 Offsets[8] =
+	{
+		int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+		int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+	};
+
+	float Occlusion = 1.0;
+	[unroll]
+	for (int i = 0; i < 8; i++)
+	{
+		int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + Offsets[i] * int2(ContactRadius, ContactRadius), int2(0, 0), TextureSize - 1);
+		float2 SampleUV = (float2(SamplePixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+		float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+		float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
+		float3 VectorToSample = SamplePos - WorldPos;
+		float Distance = length(VectorToSample);
+		float Horizon = saturate(dot(Normal, VectorToSample / max(Distance, 1e-4)));
+		float DistanceFalloff = saturate(1.0 - Distance / (ContactRadius * 40.0));
+		Occlusion -= Horizon * DistanceFalloff * 0.12;
+	}
+
+	Occlusion = saturate(Occlusion);
+	OutIndirect[DispatchThreadId.xy] = float4(Indirect.rgb * Occlusion, Indirect.a);
+}

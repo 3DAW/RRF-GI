@@ -1,0 +1,29 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "RRFGISubsystem.generated.h"
+
+class ARRFGIVolume;
+
+UCLASS()
+class RRFGI_API URRFGISubsystem : public UTickableWorldSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+	virtual void Tick(float DeltaTime) override;
+	virtual TStatId GetStatId() const override;
+
+	void RegisterVolume(ARRFGIVolume* Volume);
+	void UnregisterVolume(ARRFGIVolume* Volume);
+
+	const TArray<TWeakObjectPtr<ARRFGIVolume>>& GetVolumes() const { return Volumes; }
+
+	static URRFGISubsystem* Get(const UWorld* World);
+
+private:
+	TArray<TWeakObjectPtr<ARRFGIVolume>> Volumes;
+};
