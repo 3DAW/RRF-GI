@@ -414,9 +414,86 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		static_cast<float>(-WorldBounds.Min.Z),
 		0.0f);
 
+	if (bMonteCarlo)
+	{
+		BlurVolumeField(Irradiance, Visibility, Dim);
+	}
+
 	BuildBakePreview(Irradiance, Visibility, WorldBounds, Dim);
 	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
 	bHasGpuData = true;
+}
+
+void URRFGIVolumeComponent::BlurVolumeField(TArray<FFloat16Color>& Irradiance, TArray<FFloat16Color>& Visibility, int32 Dim)
+{
+	const int32 Count = Dim * Dim * Dim;
+	if (Irradiance.Num() != Count || Visibility.Num() != Count)
+	{
+		return;
+	}
+
+	auto IndexOf = [Dim](int32 X, int32 Y, int32 Z)
+	{
+		return FMath::Clamp(X, 0, Dim - 1) + FMath::Clamp(Y, 0, Dim - 1) * Dim + FMath::Clamp(Z, 0, Dim - 1) * Dim * Dim;
+	};
+
+	TArray<FFloat16Color> IrradianceBlur = Irradiance;
+	TArray<FFloat16Color> VisibilityBlur = Visibility;
+	const float Kernel[3] = { 0.25f, 0.5f, 0.25f };
+	const int32 Offsets[3] = { -1, 0, 1 };
+
+	auto BlurAxis = [&](int32 Axis)
+	{
+		for (int32 Z = 0; Z < Dim; ++Z)
+		{
+			for (int32 Y = 0; Y < Dim; ++Y)
+			{
+				for (int32 X = 0; X < Dim; ++X)
+				{
+					const int32 Center = IndexOf(X, Y, Z);
+					const float CenterAO = FLinearColor(Visibility[Center]).A;
+					if (CenterAO <= 0.02f)
+					{
+						IrradianceBlur[Center] = Irradiance[Center];
+						VisibilityBlur[Center] = Visibility[Center];
+						continue;
+					}
+
+					FLinearColor Irr = FLinearColor::Transparent;
+					FLinearColor Vis = FLinearColor::Transparent;
+					float WeightSum = 0.0f;
+					for (int32 K = 0; K < 3; ++K)
+					{
+						const int32 Offset = Offsets[K];
+						const int32 SX = Axis == 0 ? X + Offset : X;
+						const int32 SY = Axis == 1 ? Y + Offset : Y;
+						const int32 SZ = Axis == 2 ? Z + Offset : Z;
+						const int32 SampleIndex = IndexOf(SX, SY, SZ);
+						const FLinearColor SampleVis(Visibility[SampleIndex]);
+						if (SampleVis.A <= 0.02f)
+						{
+							continue;
+						}
+						const float W = Kernel[K] * SampleVis.A;
+						Irr += FLinearColor(Irradiance[SampleIndex]) * W;
+						Vis += SampleVis * W;
+						WeightSum += W;
+					}
+					if (WeightSum > 1e-4f)
+					{
+						IrradianceBlur[Center] = FFloat16Color(Irr / WeightSum);
+						VisibilityBlur[Center] = FFloat16Color(Vis / WeightSum);
+					}
+				}
+			}
+		}
+		Irradiance = IrradianceBlur;
+		Visibility = VisibilityBlur;
+	};
+
+	BlurAxis(0);
+	BlurAxis(1);
+	BlurAxis(2);
 }
 
 void URRFGIVolumeComponent::UploadVolume_RenderThread(

@@ -54,6 +54,13 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float ContactStrength = 0.9f;
 
+	/** Edge-aware A-trous wavelet denoise of the GI buffer. Smooths Monte Carlo splotches at runtime. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
+	bool bDenoise = true;
+
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "6"))
+	int32 DenoiseIterations = 5;
+
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "16"))
 	int32 MaxDynamicLights = 16;
 

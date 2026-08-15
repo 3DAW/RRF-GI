@@ -44,6 +44,7 @@ private:
 	void UploadVolume_RenderThread(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, FIntVector Dims);
 
 	void BuildBakePreview(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, const FBox& WorldBounds, int32 Dim);
+	void BlurVolumeField(TArray<FFloat16Color>& Irradiance, TArray<FFloat16Color>& Visibility, int32 Dim);
 
 	FIntVector Resolution = FIntVector(32, 32, 32);
 	float IntensityScale = 1.0f;

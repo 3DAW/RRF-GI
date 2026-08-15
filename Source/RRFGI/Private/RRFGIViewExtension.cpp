@@ -54,6 +54,12 @@ namespace RRFGI
 		TEXT("RRF-GI debug view: 0=lit, 1=GI only, 2=contact AO, 3=heatmap, 4=corners/edges, 5=raw GI. Corner square is green with a volume."),
 		ECVF_RenderThreadSafe);
 
+	static TAutoConsoleVariable<int32> CVarDenoise(
+		TEXT("r.RRFGI.Denoise"),
+		1,
+		TEXT("Edge-aware A-trous GI denoise (0/1). Smooths Monte Carlo splotches at runtime."),
+		ECVF_RenderThreadSafe);
+
 	FVector3f BasisDirection(int32 Index, int32 Count)
 	{
 		const float Phi = 3.14159265359f * (3.0f - FMath::Sqrt(5.0f));
@@ -126,6 +132,8 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	ContactRadius = Settings ? Settings->ContactRadius : 1.0f;
 	AOContrast = Settings ? Settings->AOContrast : 1.5f;
 	ContactStrength = Settings ? Settings->ContactStrength : 0.9f;
+	bDenoise = (Settings ? Settings->bDenoise : true) && RRFGI::CVarDenoise.GetValueOnGameThread() != 0;
+	DenoiseIterations = Settings ? FMath::Clamp(Settings->DenoiseIterations, 1, 6) : 5;
 	TemporalAlpha = Settings ? Settings->TemporalAlpha : 0.12f;
 	bContactCorrection = Settings ? Settings->bContactCorrection : true;
 	bTemporalReconstruction = Settings ? Settings->bTemporalReconstruction : true;
@@ -429,10 +437,47 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		AfterContact = Contacted;
 	}
 
-	FRDGTextureRef FinalIndirect = AfterContact;
+	FRDGTextureRef AfterDenoise = AfterContact;
+	if (bDenoise)
+	{
+		FRDGTextureRef Ping = AfterContact;
+		const int32 Iterations = FMath::Clamp(DenoiseIterations, 1, 6);
+		for (int32 Iteration = 0; Iteration < Iterations; ++Iteration)
+		{
+			FRDGTextureRef Pong = GraphBuilder.CreateTexture(IndirectDesc, TEXT("RRFGI.Denoise"));
+			FRRFGIDenoiseCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIDenoiseCS::FParameters>();
+			Parameters->SceneDepthTexture = SceneDepth;
+			Parameters->SceneNormalTexture = GBufferA;
+			Parameters->IndirectTexture = Ping;
+			Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+			Parameters->OutIndirect = GraphBuilder.CreateUAV(Pong);
+			Parameters->ClipToTranslatedWorld = ClipToTranslatedWorld;
+			Parameters->PreViewTranslation = PreViewTranslation;
+			Parameters->InvTextureSize = InvTextureSize;
+			Parameters->ViewRectMin = ViewRectMin;
+			Parameters->InvViewSize = InvViewSize;
+			Parameters->TextureSize = Extent;
+			Parameters->Step = 1 << Iteration;
+			Parameters->PhiNormal = 12.0f;
+			Parameters->PhiDepth = 1.25f;
+			Parameters->PhiColor = 8.0f;
+
+			TShaderMapRef<FRRFGIDenoiseCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("RRFGI.Denoise %d", 1 << Iteration),
+				ComputeShader,
+				Parameters,
+				FComputeShaderUtils::GetGroupCount(Extent, FIntPoint(8, 8)));
+			Ping = Pong;
+		}
+		AfterDenoise = Ping;
+	}
+
+	FRDGTextureRef FinalIndirect = AfterDenoise;
 	if (bTemporalReconstruction)
 	{
-		FRDGTextureRef HistoryIndirectRDG = AfterContact;
+		FRDGTextureRef HistoryIndirectRDG = AfterDenoise;
 		uint32 bValidHistory = 0;
 
 		if (HistoryIndirect.IsValid() && HistoryExtent == Extent)
@@ -442,7 +487,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		}
 
 		FRRFGITemporalCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGITemporalCS::FParameters>();
-		Parameters->CurrentIndirect = AfterContact;
+		Parameters->CurrentIndirect = AfterDenoise;
 		Parameters->HistoryIndirect = HistoryIndirectRDG;
 		Parameters->VelocityTexture = Velocity ? Velocity : AfterContact;
 		Parameters->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();

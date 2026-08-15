@@ -33,6 +33,8 @@ private:
 	float ContactRadius = 1.0f;
 	float AOContrast = 1.5f;
 	float ContactStrength = 0.9f;
+	bool bDenoise = true;
+	int32 DenoiseIterations = 5;
 	float TemporalAlpha = 0.12f;
 	bool bContactCorrection = true;
 	bool bTemporalReconstruction = true;

@@ -68,6 +68,35 @@ class FRRFGIContactCS : public FGlobalShader
 	}
 };
 
+class FRRFGIDenoiseCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIDenoiseCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIDenoiseCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneNormalTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IndirectTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, PointClampSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutIndirect)
+		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
+		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector2f, InvTextureSize)
+		SHADER_PARAMETER(FVector2f, ViewRectMin)
+		SHADER_PARAMETER(FVector2f, InvViewSize)
+		SHADER_PARAMETER(FIntPoint, TextureSize)
+		SHADER_PARAMETER(int32, Step)
+		SHADER_PARAMETER(float, PhiNormal)
+		SHADER_PARAMETER(float, PhiDepth)
+		SHADER_PARAMETER(float, PhiColor)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
 class FRRFGITemporalCS : public FGlobalShader
 {
 	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGITemporalCS, RRFGISHADERS_API);
