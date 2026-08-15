@@ -24,6 +24,7 @@ public:
 private:
 	void RegisterSettings();
 	void UnregisterSettings();
+	void RegisterViewExtension();
 
 	TSharedPtr<FRRFGIViewExtension, ESPMode::ThreadSafe> ViewExtension;
 };

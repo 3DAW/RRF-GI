@@ -1,22 +1,31 @@
 #include "/Engine/Public/Platform.ush"
-#include "/Engine/Private/Common.ush"
 
 Texture2D SceneDepthTexture;
 Texture2D SceneNormalTexture;
 Texture2D IndirectTexture;
 SamplerState PointClampSampler;
-
 RWTexture2D<float4> OutIndirect;
 
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
 int2 TextureSize;
 float ContactRadius;
+float AOContrast;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 {
-	float2 UV = (float2(PixelCoord) + 0.5) * View.BufferSizeAndInvSize.zw;
-	float2 ClipXY = UV * float2(2.0, -2.0) + float2(-1.0, 1.0);
-	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), View.ClipToTranslatedWorld);
-	return Translated.xyz / max(Translated.w, 1e-6) - View.PreViewTranslation;
+	float2 ScreenUV = (float2(PixelCoord) + 0.5 - ViewRectMin) * InvViewSize;
+	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+float Hash12(float2 P)
+{
+	return frac(sin(dot(P, float2(127.1, 311.7))) * 43758.5453);
 }
 
 [numthreads(8, 8, 1)]
@@ -27,40 +36,73 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
 	float4 Indirect = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
 	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
 
 	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
 	{
-		OutIndirect[DispatchThreadId.xy] = 0;
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
 		return;
 	}
 
-	float3 Normal = normalize(SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0);
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6 || !all(isfinite(Indirect.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
+		return;
+	}
+	Normal = normalize(Normal);
 	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
 
-	const int2 Offsets[8] =
-	{
-		int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
-		int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
-	};
+	float WorldRadius = max(ContactRadius, 0.25) * 90.0;
+	float Noise = Hash12(float2(DispatchThreadId.xy));
+	float Crease = 0.0;
+	float Cavity = 0.0;
 
-	float Occlusion = 1.0;
+	const int Directions = 8;
+	const int Steps = 4;
 	[unroll]
-	for (int i = 0; i < 8; i++)
+	for (int d = 0; d < Directions; d++)
 	{
-		int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + Offsets[i] * int2(ContactRadius, ContactRadius), int2(0, 0), TextureSize - 1);
-		float2 SampleUV = (float2(SamplePixel) + 0.5) * View.BufferSizeAndInvSize.zw;
-		float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
-		float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
-		float3 VectorToSample = SamplePos - WorldPos;
-		float Distance = length(VectorToSample);
-		float Horizon = saturate(dot(Normal, VectorToSample / max(Distance, 1e-4)));
-		float DistanceFalloff = saturate(1.0 - Distance / (ContactRadius * 40.0));
-		Occlusion -= Horizon * DistanceFalloff * 0.12;
+		float Angle = (float(d) + Noise) * 6.2831853 / float(Directions);
+		float2 Dir = float2(cos(Angle), sin(Angle));
+		[unroll]
+		for (int s = 1; s <= Steps; s++)
+		{
+			float PixelRadius = (float(s) / float(Steps)) * lerp(6.0, 36.0, saturate(ContactRadius));
+			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius)), int2(0, 0), TextureSize - 1);
+			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
+			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0)
+			{
+				continue;
+			}
+
+			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
+			float3 VectorToSample = SamplePos - WorldPos;
+			float Distance = length(VectorToSample);
+			if (Distance < 1.0)
+			{
+				continue;
+			}
+
+			float Proximity = saturate(1.0 - Distance / WorldRadius);
+			float Soft = Proximity * Proximity;
+			Crease += Soft;
+
+			float3 SampleDir = VectorToSample / Distance;
+			float Horizon = saturate(dot(Normal, SampleDir) - 0.02);
+			Cavity += Horizon * Soft;
+		}
 	}
 
-	Occlusion = saturate(Occlusion);
-	OutIndirect[DispatchThreadId.xy] = float4(Indirect.rgb * Occlusion, Indirect.a);
+	float InvTaps = 1.0 / float(Directions * Steps);
+	float ScreenAO = saturate(1.0 - Crease * InvTaps * 1.8 - Cavity * InvTaps * 1.1);
+	ScreenAO = pow(ScreenAO, max(AOContrast, 0.5));
+	ScreenAO = lerp(ScreenAO, 1.0, 0.08);
+
+	float CombinedAO = saturate(saturate(Indirect.a) * ScreenAO);
+	float3 Result = max(Indirect.rgb * lerp(0.45, 1.0, ScreenAO), 0.0);
+	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Result)) ? Result : 0.0, CombinedAO);
 }

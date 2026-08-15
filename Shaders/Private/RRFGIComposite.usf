@@ -1,12 +1,24 @@
 #include "/Engine/Public/Platform.ush"
-#include "/Engine/Private/Common.ush"
-#include "/Engine/Private/ScreenPass.ush"
 
 Texture2D SceneColorTexture;
 Texture2D SceneBaseColorTexture;
 Texture2D IndirectTexture;
 SamplerState PointClampSampler;
 float Intensity;
+float ContactStrength;
+uint DebugMode;
+uint bHasVolume;
+
+float3 Heatmap(float T)
+{
+	T = saturate(T);
+	float3 C = 0;
+	C = lerp(float3(0.02, 0.04, 0.35), float3(0.05, 0.55, 0.9), saturate(T * 4.0));
+	C = lerp(C, float3(0.15, 0.85, 0.2), saturate(T * 4.0 - 1.0));
+	C = lerp(C, float3(0.95, 0.85, 0.08), saturate(T * 4.0 - 2.0));
+	C = lerp(C, float3(0.95, 0.12, 0.04), saturate(T * 4.0 - 3.0));
+	return C;
+}
 
 void MainPS(
 	in noperspective float4 UVAndScreenPos : TEXCOORD0,
@@ -15,7 +27,50 @@ void MainPS(
 {
 	float2 UV = UVAndScreenPos.xy;
 	float3 SceneColor = SceneColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
-	float3 BaseColor = SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
-	float3 Indirect = IndirectTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
-	OutColor = float4(SceneColor + Indirect * BaseColor * Intensity, 1.0);
+	float3 BaseColor = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb);
+	float4 Packed = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
+	float3 Indirect = max(Packed.rgb, 0.0) * max(Intensity, 0.0);
+	float AO = saturate(Packed.a);
+	if (!all(isfinite(Indirect)))
+	{
+		Indirect = 0;
+		AO = 1;
+	}
+
+	if (DebugMode > 0)
+	{
+		if (SvPosition.x < 28 && SvPosition.y < 28)
+		{
+			OutColor = bHasVolume > 0 ? float4(0.15, 1.0, 0.25, 1) : float4(1.0, 0.8, 0.1, 1);
+			return;
+		}
+		if (DebugMode == 1)
+		{
+			OutColor = float4(Indirect * BaseColor, 1);
+			return;
+		}
+		if (DebugMode == 2)
+		{
+			OutColor = float4(AO, AO, AO, 1);
+			return;
+		}
+		if (DebugMode == 3)
+		{
+			OutColor = float4(Heatmap(dot(Indirect, float3(0.2126, 0.7152, 0.0722)) * 0.6), 1);
+			return;
+		}
+		if (DebugMode == 4)
+		{
+			float Crease = pow(1.0 - AO, 1.6);
+			OutColor = float4(SceneColor * 0.2 + float3(Crease, Crease * 0.28, 0.04), 1);
+			return;
+		}
+		OutColor = float4(Indirect, 1);
+		return;
+	}
+
+	float Contact = lerp(1.0, AO, saturate(ContactStrength));
+	float3 Direct = SceneColor * Contact;
+	float3 Bounce = clamp(Indirect, 0.0, 8.0) * BaseColor * lerp(0.55, 1.0, AO);
+	OutColor = float4(Direct + Bounce, 1.0);
 }

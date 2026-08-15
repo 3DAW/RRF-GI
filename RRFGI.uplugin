@@ -20,7 +20,7 @@
 		{
 			"Name": "RRFGI",
 			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit",
+			"LoadingPhase": "PostEngineInit",
 			"PlatformAllowList": [ "Win64" ]
 		},
 		{

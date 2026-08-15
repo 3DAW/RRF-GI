@@ -6,6 +6,7 @@ public class RRFGIShaders : ModuleRules
 	public RRFGIShaders(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		bUseUnity = false;
 
 		PublicDependencyModuleNames.AddRange(new string[]
 		{
@@ -14,6 +15,7 @@ public class RRFGIShaders : ModuleRules
 			"Engine",
 			"RenderCore",
 			"RHI",
+			"Renderer",
 			"Projects"
 		});
 

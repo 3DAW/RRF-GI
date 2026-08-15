@@ -22,6 +22,18 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI", meta = (ClampMin = "0.0", ClampMax = "8.0"))
 	float Intensity = 1.0f;
 
+	/** When enabled, RRF-GI owns dynamic GI: Lumen GI/reflections are forced off for those views. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI")
+	bool bReplaceLumen = true;
+
+	/** Steal SkyLight SH/color into RRF-GI and disable engine sky lighting / reflection-environment IBL. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI")
+	bool bOverrideSkyLight = true;
+
+	/** 0=lit, 1=GI only, 2=contact AO, 3=heatmap, 4=corners/edges, 5=raw GI. Green/yellow square proves the pass ran. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI", meta = (ClampMin = "0", ClampMax = "5", ConsoleVariable = "r.RRFGI.Visualize"))
+	int32 Visualize = 0;
+
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
 	bool bContactCorrection = true;
 
@@ -32,10 +44,18 @@ public:
 	float TemporalAlpha = 0.12f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "8.0"))
-	float ContactRadius = 1.5f;
+	float ContactRadius = 1.0f;
+
+	/** How hard screen-space contact darkens creases. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.5", ClampMax = "3.0"))
+	float AOContrast = 1.5f;
+
+	/** How much contact AO multiplies direct lighting (0=off, 1=full). */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float ContactStrength = 0.9f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "16"))
-	int32 MaxDynamicLights = 8;
+	int32 MaxDynamicLights = 16;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
 	bool bUseSkyLight = true;

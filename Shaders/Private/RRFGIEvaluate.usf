@@ -1,5 +1,4 @@
 #include "/Engine/Public/Platform.ush"
-#include "/Engine/Private/Common.ush"
 
 Texture2D SceneDepthTexture;
 Texture2D SceneNormalTexture;
@@ -8,15 +7,30 @@ Texture3D IrradianceVolume;
 Texture3D VisibilityVolume;
 SamplerState PointClampSampler;
 SamplerState LinearClampSampler;
-
 RWTexture2D<float4> OutIndirect;
 
 float4 LightBasis[16];
+float4 LightPosRadius[16];
+float4 LightColorSpot[16];
+float4 LightDirType[16];
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
 float3 VolumeWorldMin;
 float3 VolumeWorldSize;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
 int2 TextureSize;
-float Intensity;
 uint bHasVolume;
+uint LightCount;
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 ScreenUV = (float2(PixelCoord) + 0.5 - ViewRectMin) * InvViewSize;
+	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
 
 float3 BasisDirection(int Index)
 {
@@ -27,38 +41,29 @@ float3 BasisDirection(int Index)
 	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
 }
 
-float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+float LightAttenuation(float3 WorldPos, uint Index, out float3 L)
 {
-	float2 UV = (float2(PixelCoord) + 0.5) * View.BufferSizeAndInvSize.zw;
-	float2 ClipXY = UV * float2(2.0, -2.0) + float2(-1.0, 1.0);
-	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), View.ClipToTranslatedWorld);
-	return Translated.xyz / max(Translated.w, 1e-6) - View.PreViewTranslation;
-}
-
-float3 EvaluateResponse(float3 WorldPos, float3 Normal)
-{
-	float3 Indirect = 0;
-
-	[unroll]
-	for (int k = 0; k < 16; k++)
+	float Type = LightDirType[Index].w;
+	if (Type < 1.5)
 	{
-		float3 Axis = BasisDirection(k);
-		float Cosine = saturate(dot(Normal, Axis));
-		float3 BasisLight = LightBasis[k].rgb;
-		Indirect += BasisLight * Cosine * (1.0 / 3.14159265);
+		L = LightDirType[Index].xyz;
+		return 1.0;
 	}
 
-	if (bHasVolume > 0)
+	float3 ToLight = LightPosRadius[Index].xyz - WorldPos;
+	float Dist = length(ToLight);
+	L = ToLight / max(Dist, 1e-4);
+	float InvRadius = LightPosRadius[Index].w;
+	float X = saturate(1.0 - Dist * InvRadius);
+	float Atten = X * X;
+	if (Type > 2.5)
 	{
-		float3 UVW = (WorldPos - VolumeWorldMin) / VolumeWorldSize;
-		float Inside = all(UVW >= 0.0) && all(UVW <= 1.0) ? 1.0 : 0.0;
-		float3 VolumeIrradiance = IrradianceVolume.SampleLevel(LinearClampSampler, saturate(UVW), 0).rgb;
-		float3 Visibility = VisibilityVolume.SampleLevel(LinearClampSampler, saturate(UVW), 0).rgb * 2.0 - 1.0;
-		float DirectionMatch = saturate(dot(normalize(Visibility + 1e-4), Normal) * 0.5 + 0.5);
-		Indirect = lerp(Indirect, Indirect * 0.35 + VolumeIrradiance * DirectionMatch, Inside);
+		float CosSpot = saturate(dot(L, -LightDirType[Index].xyz));
+		float Outer = LightColorSpot[Index].w;
+		float Spot = saturate((CosSpot - Outer) / max(1e-3, 1.0 - Outer));
+		Atten *= Spot * Spot;
 	}
-
-	return Indirect * Intensity;
+	return Atten;
 }
 
 [numthreads(8, 8, 1)]
@@ -69,18 +74,77 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * View.BufferSizeAndInvSize.zw;
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
 	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
 	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
 	{
-		OutIndirect[DispatchThreadId.xy] = 0;
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
 		return;
 	}
 
-	float4 GBufferA = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0);
-	float3 Normal = normalize(GBufferA.xyz * 2.0 - 1.0);
-	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
-	float3 Indirect = EvaluateResponse(WorldPos, Normal);
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6)
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
+		return;
+	}
+	Normal = normalize(Normal);
 
-	OutIndirect[DispatchThreadId.xy] = float4(max(Indirect, 0.0), 1.0);
+	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
+	float3 Indirect = 0;
+	float AO = 1.0;
+
+	if (bHasVolume > 0)
+	{
+		float3 UVW = (WorldPos - VolumeWorldMin) / VolumeWorldSize;
+		if (all(UVW >= 0.0) && all(UVW <= 1.0))
+		{
+			float3 VolumeIrradiance = IrradianceVolume.SampleLevel(LinearClampSampler, UVW, 0).rgb;
+			AO = saturate(VisibilityVolume.SampleLevel(LinearClampSampler, UVW, 0).a);
+			Indirect = VolumeIrradiance;
+			[unroll]
+			for (int k = 0; k < 16; k++)
+			{
+				float3 Axis = BasisDirection(k);
+				Indirect += LightBasis[k].rgb * saturate(dot(Normal, Axis)) * (0.15 / 3.14159265) * AO;
+			}
+		}
+		else
+		{
+			[unroll]
+			for (int k = 0; k < 16; k++)
+			{
+				float3 Axis = BasisDirection(k);
+				Indirect += LightBasis[k].rgb * saturate(dot(Normal, Axis)) * (1.0 / 3.14159265);
+			}
+			[loop]
+			for (uint i = 0; i < LightCount; i++)
+			{
+				float3 L;
+				float Atten = LightAttenuation(WorldPos, i, L);
+				float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
+				Indirect += LightColorSpot[i].rgb * Atten * Wrap;
+			}
+		}
+	}
+	else
+	{
+		[unroll]
+		for (int k = 0; k < 16; k++)
+		{
+			float3 Axis = BasisDirection(k);
+			Indirect += LightBasis[k].rgb * saturate(dot(Normal, Axis)) * (1.0 / 3.14159265);
+		}
+		[loop]
+		for (uint i = 0; i < LightCount; i++)
+		{
+			float3 L;
+			float Atten = LightAttenuation(WorldPos, i, L);
+			float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
+			Indirect += LightColorSpot[i].rgb * Atten * Wrap;
+		}
+	}
+
+	Indirect = clamp(Indirect, 0.0, 16.0);
+	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Indirect)) ? Indirect : 0.0, AO);
 }
