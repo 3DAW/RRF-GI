@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 using UnrealBuildTool;
 using System.IO;
 
@@ -31,7 +33,8 @@ public class RRFGI : ModuleRules
 			"RenderCore",
 			"RHI",
 			"Engine",
-			"DeveloperSettings"
+			"DeveloperSettings",
+			"MeshDescription"
 		});
 
 		if (Target.bBuildEditor)
@@ -39,7 +42,10 @@ public class RRFGI : ModuleRules
 			PrivateDependencyModuleNames.AddRange(new string[]
 			{
 				"UnrealEd",
-				"BSPUtils"
+				"BSPUtils",
+				"PropertyEditor",
+				"Slate",
+				"SlateCore"
 			});
 		}
 	}

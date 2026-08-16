@@ -1,0 +1,110 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+RWTexture2D<float4> OutIndirect;
+
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
+float3 CameraWorldPos;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+int2 TextureSize;
+float VoxelCm;
+float FilterStrength;
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 ScreenUV = (float2(PixelCoord) + 0.5 - ViewRectMin) * InvViewSize;
+	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+
+	int2 Pixel = int2(DispatchThreadId.xy);
+	float2 UV = (float2(Pixel) + 0.5) * InvTextureSize;
+	float4 Center = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0 || !all(isfinite(Center.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = Center;
+		return;
+	}
+
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6)
+	{
+		OutIndirect[DispatchThreadId.xy] = Center;
+		return;
+	}
+	Normal = normalize(Normal);
+	float3 WorldPos = ReconstructWorldPosition(uint2(Pixel), DeviceZ);
+
+	float2 NeighborUV = (float2(Pixel + int2(1, 0)) + 0.5) * InvTextureSize;
+	float NeighborZ = SceneDepthTexture.SampleLevel(PointClampSampler, NeighborUV, 0).r;
+	float PixelWorld = 2.0;
+	if (NeighborZ > 0.0 && NeighborZ < 1.0)
+	{
+		PixelWorld = max(length(ReconstructWorldPosition(uint2(Pixel + int2(1, 0)), NeighborZ) - WorldPos), 0.15);
+	}
+
+	float RadiusPx = clamp(1.15 * max(VoxelCm, 4.0) / PixelWorld, 1.0, 16.0);
+	float ViewDist = length(WorldPos - CameraWorldPos);
+	RadiusPx *= lerp(1.35, 1.0, saturate(ViewDist / 220.0));
+	int Stride = max(int(round(RadiusPx / 2.0)), 1);
+
+	float4 Acc = Center * 0.001;
+	float WSum = 0.001;
+	float CenterLum = dot(Center.rgb, float3(0.2126, 0.7152, 0.0722));
+
+	[unroll]
+	for (int y = -2; y <= 2; y++)
+	{
+		[unroll]
+		for (int x = -2; x <= 2; x++)
+		{
+			int2 SamplePixel = clamp(Pixel + int2(x, y) * Stride, int2(0, 0), TextureSize - 1);
+			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
+			float4 SampleGI = IndirectTexture.SampleLevel(PointClampSampler, SampleUV, 0);
+			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0 || !all(isfinite(SampleGI.rgb)))
+			{
+				continue;
+			}
+
+			float3 SampleN = SceneNormalTexture.SampleLevel(PointClampSampler, SampleUV, 0).xyz * 2.0 - 1.0;
+			if (dot(SampleN, SampleN) < 1e-6)
+			{
+				continue;
+			}
+			SampleN = normalize(SampleN);
+			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
+			float Spatial = exp(-0.35 * float(x * x + y * y));
+			float Wn = pow(saturate(dot(Normal, SampleN)), 8.0);
+			float Wz = exp(-length(SamplePos - WorldPos) / max(VoxelCm * 1.5, 8.0));
+			float SampleLum = dot(SampleGI.rgb, float3(0.2126, 0.7152, 0.0722));
+			float Wc = exp(-abs(SampleLum - CenterLum) * 0.9);
+			float W = Spatial * Wn * Wz * Wc;
+			Acc += SampleGI * W;
+			WSum += W;
+		}
+	}
+
+	float4 Result = Acc / max(WSum, 1e-5);
+	Result.rgb = clamp(Result.rgb, 0.0, 16.0);
+	Result.a = saturate(Result.a);
+	OutIndirect[DispatchThreadId.xy] = all(isfinite(Result.rgb)) ? Result : Center;
+}

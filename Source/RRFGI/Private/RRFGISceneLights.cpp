@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGISceneLights.h"
 #include "UObject/UObjectIterator.h"
 #include "Engine/World.h"

@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGIVolume.h"
 #include "RRFGIVolumeComponent.h"
 #include "RRFGISubsystem.h"
@@ -7,10 +9,16 @@
 #include "Engine/Polys.h"
 #include "Model.h"
 #include "DrawDebugHelpers.h"
+#include "Misc/ScopedSlowTask.h"
 
 #if WITH_EDITOR
 #include "Builders/CubeBuilder.h"
 #include "BSPOps.h"
+#include "FileHelpers.h"
+#include "Modules/ModuleManager.h"
+#include "PropertyEditorModule.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
 #endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogRRFGI, Log, All);
@@ -55,20 +63,27 @@ ARRFGIVolume::ARRFGIVolume()
 
 bool ARRFGIVolume::ShouldTickIfViewportsOnly() const
 {
-	return bShowBakePreview;
+	return bShowBakePreview || (ResponseField && ResponseField->HasPendingPreview());
 }
 
 void ARRFGIVolume::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 #if WITH_EDITOR
-	if (bShowBakePreview && GIsEditor)
+	if (GIsEditor)
 	{
-		if (const UWorld* World = GetWorld())
+		if (ResponseField)
 		{
-			if (!World->IsGameWorld())
+			ResponseField->PollPreviewReadback(PreviewSettings);
+		}
+		if (bShowBakePreview)
+		{
+			if (const UWorld* World = GetWorld())
 			{
-				DrawBakePreview();
+				if (!World->IsGameWorld())
+				{
+					DrawBakePreview();
+				}
 			}
 		}
 	}
@@ -90,6 +105,11 @@ void ARRFGIVolume::PostLoad()
 	if (GIsEditor)
 	{
 		EnsureDefaultBrush();
+		if (FMath::IsNearlyEqual(PreviewPointSize, 10.0f))
+		{
+			PreviewPointSize = 1.0f;
+		}
+		RefreshSavedGIFileSize(false);
 	}
 #endif
 }
@@ -102,6 +122,12 @@ void ARRFGIVolume::PostRegisterAllComponents()
 	{
 		Subsystem->RegisterVolume(this);
 	}
+#if WITH_EDITOR
+	if (GIsEditor)
+	{
+		RefreshSavedGIFileSize(false);
+	}
+#endif
 }
 
 void ARRFGIVolume::BeginPlay()
@@ -118,7 +144,14 @@ void ARRFGIVolume::BeginPlay()
 		ResponseField->SetIntensityScale(IntensityScale);
 		if (!ResponseField->HasGpuData())
 		{
-			CaptureFallbackField();
+			if (ResponseField->HasSavedBake())
+			{
+				ResponseField->RestoreGpuFromSaved();
+			}
+			else
+			{
+				CaptureFallbackField();
+			}
 		}
 	}
 }
@@ -148,18 +181,98 @@ void ARRFGIVolume::CaptureFallbackField()
 	}
 
 	ResponseField->SetIntensityScale(IntensityScale);
-	ResponseField->CaptureFallbackField(Box, BakeSettings);
+	ResponseField->CaptureFallbackField(Box, BakeSettings, PreviewSettings);
 
 	const FIntVector Dims = ResponseField->GetResolution();
 	UE_LOG(LogRRFGI, Display, TEXT("RRF-GI captured fallback field %dx%dx%d on %s"), Dims.X, Dims.Y, Dims.Z, *GetName());
 	if (GEngine)
 	{
 		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Green,
-			FString::Printf(TEXT("RRF-GI captured %dx%dx%d.  r.RRFGI.Visualize 1=GI 2=AO 3=heat 4=corners 5=raw.  Set Intensity Scale back to 1."), Dims.X, Dims.Y, Dims.Z));
+			FString::Printf(TEXT("RRF-GI captured %dx%dx%d surface voxels. Output Log shows empty/solid skipped."), Dims.X, Dims.Y, Dims.Z));
 	}
 }
 
+void ARRFGIVolume::StoreGI()
+{
+	if (!ResponseField)
+	{
+		return;
+	}
+
+	if (!ResponseField->HasGpuData() && !ResponseField->HasSavedBake())
+	{
+		UE_LOG(LogRRFGI, Warning, TEXT("RRF-GI: capture first, then Store GI on %s."), *GetName());
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 1, 6.0f, FColor::Orange,
+				TEXT("RRF-GI: Capture first, then click Store GI."));
+		}
+		return;
+	}
+
+	Modify();
+	ResponseField->Modify();
+
+	FScopedSlowTask Slow(2.0f, NSLOCTEXT("RRFGI", "StoreGI", "Storing RRF-GI..."));
+	Slow.MakeDialog(true);
+	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "StoreGIReadback", "Copying surface voxels from GPU..."));
+	if (!ResponseField->StoreCapturedGI(PreviewSettings) && !ResponseField->HasSavedBake())
+	{
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 1, 6.0f, FColor::Red,
+				TEXT("RRF-GI: Store GI readback failed."));
+		}
+		return;
+	}
+	MarkPackageDirty();
+
 #if WITH_EDITOR
+	RefreshSavedGIFileSize(true);
+	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "StoreGISave", "Saving compact GI with the level..."));
+	TArray<UPackage*> PackagesToSave;
+	PackagesToSave.Add(GetOutermost());
+	const bool bSaved = UEditorLoadingAndSavingUtils::SavePackages(PackagesToSave, false);
+	const FString Message = bSaved
+		? FString::Printf(TEXT("RRF-GI saved %s."), *SavedGIFileSize)
+		: TEXT("RRF-GI: Store GI failed to save the level.");
+	UE_LOG(LogRRFGI, Display, TEXT("%s"), *Message);
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 1, 8.0f, bSaved ? FColor::Cyan : FColor::Red, Message);
+	}
+	if (bSaved)
+	{
+		FNotificationInfo Info(FText::FromString(Message));
+		Info.ExpireDuration = 6.0f;
+		Info.bFireAndForget = true;
+		FSlateNotificationManager::Get().AddNotification(Info);
+	}
+#endif
+}
+
+#if WITH_EDITOR
+void ARRFGIVolume::RefreshSavedGIFileSize(bool bRefreshDetails)
+{
+	if (ResponseField && ResponseField->HasSavedBake())
+	{
+		const float Mb = ResponseField->GetSavedBlobBytes() / (1024.0f * 1024.0f);
+		SavedGIFileSize = FString::Printf(TEXT("%.2f MB"), Mb);
+		BakeSettings.SavedFileSize = SavedGIFileSize;
+	}
+	else
+	{
+		SavedGIFileSize = TEXT("Not stored");
+		BakeSettings.SavedFileSize = SavedGIFileSize;
+	}
+
+	if (bRefreshDetails && GIsEditor && FModuleManager::Get().IsModuleLoaded(TEXT("PropertyEditor")))
+	{
+		FPropertyEditorModule& PropertyEditor = FModuleManager::GetModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+		PropertyEditor.NotifyCustomizationModuleChanged();
+	}
+}
+
 void ARRFGIVolume::EnsureDefaultBrush()
 {
 	if (Brush && Brush->Polys)
@@ -191,6 +304,11 @@ void ARRFGIVolume::EnsureDefaultBrush()
 void ARRFGIVolume::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
+	const FProperty* Member = PropertyChangedEvent.MemberProperty;
+	if (ResponseField && Member && Member->GetFName() == GET_MEMBER_NAME_CHECKED(ARRFGIVolume, PreviewSettings))
+	{
+		ResponseField->RebuildBakePreview(PreviewSettings);
+	}
 }
 
 void ARRFGIVolume::DrawBakePreview() const
@@ -206,7 +324,8 @@ void ARRFGIVolume::DrawBakePreview() const
 		return;
 	}
 
-	const float Size = PreviewPointSize;
+	const FBox Box = GetBounds().GetBox();
+	const FVector Extent = Box.Max - Box.Min;
 	for (const FRRFGIBakePreviewPoint& Point : Points)
 	{
 		FLinearColor Color;
@@ -216,11 +335,23 @@ void ARRFGIVolume::DrawBakePreview() const
 			Color = FLinearColor(Point.AmbientOcclusion, Point.AmbientOcclusion, Point.AmbientOcclusion);
 			break;
 		case ERRFGIPreviewMode::Corners:
-		{
-			const float Crease = FMath::Pow(1.0f - Point.AmbientOcclusion, 1.6f);
-			Color = FLinearColor(Crease, Crease * 0.25f, 0.04f);
+			if (Point.Class == ERRFGIPreviewClass::Corner)
+			{
+				Color = FLinearColor(1.0f, 0.35f, 0.05f);
+			}
+			else if (Point.Class == ERRFGIPreviewClass::Edge)
+			{
+				Color = FLinearColor(0.95f, 0.8f, 0.12f);
+			}
+			else if (Point.Class == ERRFGIPreviewClass::Empty)
+			{
+				Color = FLinearColor(0.08f, 0.08f, 0.1f);
+			}
+			else
+			{
+				Color = FLinearColor(0.2f, 0.45f, 0.9f);
+			}
 			break;
-		}
 		case ERRFGIPreviewMode::Heatmap:
 			Color = RRFGIHeatmap(Point.Irradiance.GetLuminance() * 0.45f);
 			break;
@@ -232,7 +363,8 @@ void ARRFGIVolume::DrawBakePreview() const
 		}
 		}
 
-		DrawDebugPoint(GetWorld(), Point.Position, Size, Color.ToFColor(true), false, 0.0f, SDPG_World);
+		const FVector WorldPos = Box.Min + Point.LocalUVW * Extent;
+		DrawDebugPoint(GetWorld(), WorldPos, FMath::Max(PreviewPointSize, 0.5f), Color.ToFColor(true), false, 0.0f, SDPG_World);
 	}
 }
 #endif

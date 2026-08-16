@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #pragma once
 
 #include "SceneViewExtension.h"
@@ -34,15 +36,37 @@ private:
 	float AOContrast = 1.5f;
 	float ContactStrength = 0.9f;
 	bool bDenoise = true;
-	int32 DenoiseIterations = 5;
+	int32 DenoiseIterations = 4;
+	uint32 DenoiseMethod = 0;
+	float DenoiseStrength = 1.0f;
+	float DenoiseSigmaSpatial = 2.5f;
+	float DenoiseSigmaRange = 0.18f;
+	int32 DenoiseSearchRadius = 3;
+	int32 DenoisePatchRadius = 1;
+	float DenoiseWaveletThreshold = 0.06f;
 	float TemporalAlpha = 0.12f;
 	bool bContactCorrection = true;
 	bool bTemporalReconstruction = true;
+	bool bScreenSpaceGI = false;
+	float ScreenSpaceGIStrength = 0.7f;
+	float ScreenSpaceGIDistance = 260.0f;
+	float FilterStrength = 0.2f;
 	bool bReplaceLumen = true;
 	int32 DebugMode = 0;
 	bool bHasVolume = false;
+	bool bAmbientEnable = true;
+	uint32 bHasAmbientHDRI = 0;
+	FTextureRHIRef AmbientHDRI;
+	FVector3f AmbientColor = FVector3f(0.85f, 0.9f, 1.0f);
+	float AmbientIntensity = 0.35f;
+	float AmbientExposure = 0.0f;
+	float AmbientContrast = 1.0f;
+	float AmbientSaturation = 1.0f;
+	float AmbientRotation = 0.0f;
+	float AmbientShadowFill = 0.8f;
 	FVector3f VolumeWorldMin = FVector3f::ZeroVector;
 	FVector3f VolumeWorldSize = FVector3f::OneVector;
+	FVector3f VolumeDimensions = FVector3f(32.0f, 32.0f, 32.0f);
 	FTextureRHIRef VolumeIrradiance;
 	FTextureRHIRef VolumeVisibility;
 

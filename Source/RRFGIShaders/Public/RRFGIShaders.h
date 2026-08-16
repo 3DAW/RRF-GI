@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
@@ -25,14 +27,28 @@ class FRRFGIEvaluateCS : public FGlobalShader
 		SHADER_PARAMETER_ARRAY(FVector4f, LightDirType, [16])
 		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
 		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector3f, CameraWorldPos)
 		SHADER_PARAMETER(FVector3f, VolumeWorldMin)
 		SHADER_PARAMETER(FVector3f, VolumeWorldSize)
+		SHADER_PARAMETER(FVector3f, VolumeDimensions)
 		SHADER_PARAMETER(FVector2f, InvTextureSize)
 		SHADER_PARAMETER(FVector2f, ViewRectMin)
 		SHADER_PARAMETER(FVector2f, InvViewSize)
 		SHADER_PARAMETER(FIntPoint, TextureSize)
 		SHADER_PARAMETER(uint32, bHasVolume)
 		SHADER_PARAMETER(uint32, LightCount)
+		SHADER_PARAMETER(float, FilterStrength)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, AmbientHDRI)
+		SHADER_PARAMETER_SAMPLER(SamplerState, AmbientSampler)
+		SHADER_PARAMETER(uint32, bHasAmbientHDRI)
+		SHADER_PARAMETER(uint32, bAmbientEnable)
+		SHADER_PARAMETER(FVector3f, AmbientColor)
+		SHADER_PARAMETER(float, AmbientIntensity)
+		SHADER_PARAMETER(float, AmbientExposure)
+		SHADER_PARAMETER(float, AmbientContrast)
+		SHADER_PARAMETER(float, AmbientSaturation)
+		SHADER_PARAMETER(float, AmbientRotation)
+		SHADER_PARAMETER(float, AmbientShadowFill)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -54,6 +70,7 @@ class FRRFGIContactCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutIndirect)
 		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
 		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector3f, CameraWorldPos)
 		SHADER_PARAMETER(FVector2f, InvTextureSize)
 		SHADER_PARAMETER(FVector2f, ViewRectMin)
 		SHADER_PARAMETER(FVector2f, InvViewSize)
@@ -89,6 +106,42 @@ class FRRFGIDenoiseCS : public FGlobalShader
 		SHADER_PARAMETER(float, PhiNormal)
 		SHADER_PARAMETER(float, PhiDepth)
 		SHADER_PARAMETER(float, PhiColor)
+		SHADER_PARAMETER(FVector3f, CameraWorldPos)
+		SHADER_PARAMETER(uint32, DenoiseMethod)
+		SHADER_PARAMETER(float, SigmaSpatial)
+		SHADER_PARAMETER(float, SigmaRange)
+		SHADER_PARAMETER(int32, SearchRadius)
+		SHADER_PARAMETER(int32, PatchRadius)
+		SHADER_PARAMETER(float, WaveletThreshold)
+		SHADER_PARAMETER(float, Strength)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGICleanupCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGICleanupCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGICleanupCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneNormalTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IndirectTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, PointClampSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutIndirect)
+		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
+		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector3f, CameraWorldPos)
+		SHADER_PARAMETER(FVector2f, InvTextureSize)
+		SHADER_PARAMETER(FVector2f, ViewRectMin)
+		SHADER_PARAMETER(FVector2f, InvViewSize)
+		SHADER_PARAMETER(FIntPoint, TextureSize)
+		SHADER_PARAMETER(float, VoxelCm)
+		SHADER_PARAMETER(float, FilterStrength)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -105,14 +158,53 @@ class FRRFGITemporalCS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CurrentIndirect)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryIndirect)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, VelocityTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER_SAMPLER(SamplerState, PointClampSampler)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutIndirect)
+		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
+		SHADER_PARAMETER(FMatrix44f, PrevTranslatedWorldToClip)
+		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector3f, PrevPreViewTranslation)
 		SHADER_PARAMETER(FVector2f, InvTextureSize)
+		SHADER_PARAMETER(FVector2f, ViewRectMin)
+		SHADER_PARAMETER(FVector2f, InvViewSize)
+		SHADER_PARAMETER(FVector2f, ViewSize)
 		SHADER_PARAMETER(FIntPoint, TextureSize)
 		SHADER_PARAMETER(float, TemporalAlpha)
 		SHADER_PARAMETER(uint32, bValidHistory)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGIScreenGICS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIScreenGICS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIScreenGICS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneNormalTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColorTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IndirectTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, PointClampSampler)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutIndirect)
+		SHADER_PARAMETER(FMatrix44f, ClipToTranslatedWorld)
+		SHADER_PARAMETER(FMatrix44f, TranslatedWorldToClip)
+		SHADER_PARAMETER(FVector3f, PreViewTranslation)
+		SHADER_PARAMETER(FVector3f, CameraWorldPos)
+		SHADER_PARAMETER(FVector2f, InvTextureSize)
+		SHADER_PARAMETER(FVector2f, ViewRectMin)
+		SHADER_PARAMETER(FVector2f, InvViewSize)
+		SHADER_PARAMETER(FVector2f, ViewSize)
+		SHADER_PARAMETER(FIntPoint, TextureSize)
+		SHADER_PARAMETER(float, Strength)
+		SHADER_PARAMETER(float, MaxDistance)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -136,6 +228,100 @@ class FRRFGICompositePS : public FGlobalShader
 		SHADER_PARAMETER(uint32, DebugMode)
 		SHADER_PARAMETER(uint32, bHasVolume)
 		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGIVoxelizeCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIVoxelizeCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIVoxelizeCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Triangles)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Occupancy)
+		SHADER_PARAMETER(FVector3f, VolumeWorldMin)
+		SHADER_PARAMETER(FVector3f, VolumeWorldSize)
+		SHADER_PARAMETER(FIntVector, OccupancyDim)
+		SHADER_PARAMETER(uint32, TriangleCount)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGIGpuBakeCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIGpuBakeCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIGpuBakeCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Occupancy)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, OutIrradiance)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, OutVisibility)
+		SHADER_PARAMETER_ARRAY(FVector4f, LightPosRadius, [16])
+		SHADER_PARAMETER_ARRAY(FVector4f, LightColorSpot, [16])
+		SHADER_PARAMETER_ARRAY(FVector4f, LightDirType, [16])
+		SHADER_PARAMETER(FVector3f, VolumeWorldMin)
+		SHADER_PARAMETER(FVector3f, VolumeWorldSize)
+		SHADER_PARAMETER(FVector3f, SkyColor)
+		SHADER_PARAMETER(FIntVector, VolumeDim)
+		SHADER_PARAMETER(FIntVector, OccupancyDim)
+		SHADER_PARAMETER(uint32, LightCount)
+		SHADER_PARAMETER(uint32, SampleCount)
+		SHADER_PARAMETER(uint32, bSurfaceOnly)
+		SHADER_PARAMETER(uint32, bIncludeSky)
+		SHADER_PARAMETER(uint32, bSoftShadows)
+		SHADER_PARAMETER(float, RayLength)
+		SHADER_PARAMETER(float, ShellCm)
+		SHADER_PARAMETER(float, AOContrast)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGIGpuPreviewCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIGpuPreviewCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIGpuPreviewCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, IrradianceVolume)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, VisibilityVolume)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, OutPreviewIrradiance)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, OutPreviewVisibility)
+		SHADER_PARAMETER(FIntVector, VolumeDim)
+		SHADER_PARAMETER(int32, PreviewDim)
+		SHADER_PARAMETER(int32, PreviewStride)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+class FRRFGIGpuPackCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIGpuPackCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIGpuPackCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, IrradianceVolume)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, VisibilityVolume)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutCount)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, OutVoxels)
+		SHADER_PARAMETER(FIntVector, VolumeDim)
+		SHADER_PARAMETER(uint32, MaxVoxels)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)

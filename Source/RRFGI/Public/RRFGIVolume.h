@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
@@ -26,11 +28,23 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
 	FRRFGIBakeSettings BakeSettings;
 
+	/** HDRI / color fill for dark walls. Change live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
+	FRRFGIAmbientSettings Ambient;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0"))
 	float IntensityScale = 1.0f;
 
+	/** Runtime cleanup only. 0 = sharp voxels, 1 = smooth. Change this live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float FilterStrength = 0.2f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
 	bool bEnabled = true;
+
+	/** Size of the GI blob stored in the level. */
+	UPROPERTY(VisibleAnywhere, Category = "RRF-GI", meta = (DisplayName = "Saved File Size"))
+	FString SavedGIFileSize = TEXT("Not stored");
 
 	/** Draw colored voxels after capture so you can see irradiance / AO / corners. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview")
@@ -39,11 +53,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview")
 	ERRFGIPreviewMode PreviewMode = ERRFGIPreviewMode::AmbientOcclusion;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview", meta = (ClampMin = "2.0", ClampMax = "40.0"))
-	float PreviewPointSize = 10.0f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview", meta = (ClampMin = "0.5", ClampMax = "40.0"))
+	float PreviewPointSize = 1.0f;
+
+	/** Wall / edge / corner / empty densities. Change these without recapturing. Save the level to keep the bake. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview")
+	FRRFGIPreviewSettings PreviewSettings;
 
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "RRF-GI")
 	void CaptureFallbackField();
+
+	/** Writes the captured GI into the level so it survives closing the project. */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "RRF-GI", meta = (DisplayName = "Store GI"))
+	void StoreGI();
 
 	virtual void PostActorCreated() override;
 	virtual void PostLoad() override;
@@ -57,5 +79,6 @@ public:
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	void EnsureDefaultBrush();
 	void DrawBakePreview() const;
+	void RefreshSavedGIFileSize(bool bRefreshDetails = false);
 #endif
 };

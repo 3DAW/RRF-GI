@@ -1,0 +1,134 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<float4> Triangles;
+RWStructuredBuffer<uint> Occupancy;
+float3 VolumeWorldMin;
+float3 VolumeWorldSize;
+int3 OccupancyDim;
+uint TriangleCount;
+
+int OccupancyIndex(int3 C)
+{
+	C = clamp(C, int3(0, 0, 0), OccupancyDim - 1);
+	return C.x + C.y * OccupancyDim.x + C.z * OccupancyDim.x * OccupancyDim.y;
+}
+
+void Stamp(int3 C)
+{
+	if (any(C < 0) || any(C >= OccupancyDim))
+	{
+		return;
+	}
+	InterlockedMax(Occupancy[OccupancyIndex(C)], 1);
+}
+
+bool PointInTri2D(float2 P, float2 A, float2 B, float2 C)
+{
+	float2 V0 = C - A;
+	float2 V1 = B - A;
+	float2 V2 = P - A;
+	float D00 = dot(V0, V0);
+	float D01 = dot(V0, V1);
+	float D02 = dot(V0, V2);
+	float D11 = dot(V1, V1);
+	float D12 = dot(V1, V2);
+	float Den = D00 * D11 - D01 * D01;
+	if (abs(Den) < 1e-12)
+	{
+		return false;
+	}
+	float U = (D11 * D02 - D01 * D12) / Den;
+	float V = (D00 * D12 - D01 * D02) / Den;
+	return U >= -0.08 && V >= -0.08 && (U + V) <= 1.08;
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x >= TriangleCount)
+	{
+		return;
+	}
+
+	float3 A = Triangles[DispatchThreadId.x * 3 + 0].xyz;
+	float3 B = Triangles[DispatchThreadId.x * 3 + 1].xyz;
+	float3 C = Triangles[DispatchThreadId.x * 3 + 2].xyz;
+	float3 Size = max(VolumeWorldSize, 1.0);
+	float3 VA = (A - VolumeWorldMin) / Size * float3(OccupancyDim);
+	float3 VB = (B - VolumeWorldMin) / Size * float3(OccupancyDim);
+	float3 VC = (C - VolumeWorldMin) / Size * float3(OccupancyDim);
+
+	float3 N = cross(VB - VA, VC - VA);
+	float NLen = length(N);
+	if (NLen < 1e-8)
+	{
+		return;
+	}
+	N /= NLen;
+	float3 AN = abs(N);
+
+	int3 Amin = int3(floor(min(VA, min(VB, VC)) - 0.51));
+	int3 Amax = int3(ceil(max(VA, max(VB, VC)) + 0.51));
+	Amin = clamp(Amin, int3(0, 0, 0), OccupancyDim - 1);
+	Amax = clamp(Amax, int3(0, 0, 0), OccupancyDim - 1);
+
+	if (AN.z >= AN.x && AN.z >= AN.y)
+	{
+		for (int Y = Amin.y; Y <= Amax.y; Y++)
+		{
+			for (int X = Amin.x; X <= Amax.x; X++)
+			{
+				float2 P = float2(X, Y) + 0.5;
+				if (!PointInTri2D(P, VA.xy, VB.xy, VC.xy))
+				{
+					continue;
+				}
+				float Zf = VA.z - (N.x * (P.x - VA.x) + N.y * (P.y - VA.y)) / N.z;
+				int Zi = int(floor(Zf));
+				Stamp(int3(X, Y, Zi - 1));
+				Stamp(int3(X, Y, Zi));
+				Stamp(int3(X, Y, Zi + 1));
+			}
+		}
+	}
+	else if (AN.y >= AN.x)
+	{
+		for (int Z = Amin.z; Z <= Amax.z; Z++)
+		{
+			for (int X = Amin.x; X <= Amax.x; X++)
+			{
+				float2 P = float2(X, Z) + 0.5;
+				if (!PointInTri2D(P, VA.xz, VB.xz, VC.xz))
+				{
+					continue;
+				}
+				float Yf = VA.y - (N.x * (P.x - VA.x) + N.z * (P.y - VA.z)) / N.y;
+				int Yi = int(floor(Yf));
+				Stamp(int3(X, Yi - 1, Z));
+				Stamp(int3(X, Yi, Z));
+				Stamp(int3(X, Yi + 1, Z));
+			}
+		}
+	}
+	else
+	{
+		for (int Z = Amin.z; Z <= Amax.z; Z++)
+		{
+			for (int Y = Amin.y; Y <= Amax.y; Y++)
+			{
+				float2 P = float2(Y, Z) + 0.5;
+				if (!PointInTri2D(P, VA.yz, VB.yz, VC.yz))
+				{
+					continue;
+				}
+				float Xf = VA.x - (N.y * (P.x - VA.y) + N.z * (P.y - VA.z)) / N.x;
+				int Xi = int(floor(Xf));
+				Stamp(int3(Xi - 1, Y, Z));
+				Stamp(int3(Xi, Y, Z));
+				Stamp(int3(Xi + 1, Y, Z));
+			}
+		}
+	}
+}

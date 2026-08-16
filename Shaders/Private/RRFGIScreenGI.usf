@@ -1,0 +1,178 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D SceneColorTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+SamplerState LinearClampSampler;
+RWTexture2D<float4> OutIndirect;
+
+float4x4 ClipToTranslatedWorld;
+float4x4 TranslatedWorldToClip;
+float3 PreViewTranslation;
+float3 CameraWorldPos;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+float2 ViewSize;
+int2 TextureSize;
+float Strength;
+float MaxDistance;
+
+float3 ReconstructWorldPosition(float2 ViewportUV, float DeviceZ)
+{
+	float2 ClipXY = ViewportUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+float2 WorldToViewportUV(float3 WorldPos)
+{
+	float4 Clip = mul(float4(WorldPos + PreViewTranslation, 1.0), TranslatedWorldToClip);
+	float InvW = rcp(max(Clip.w, 1e-6));
+	return Clip.xy * InvW * float2(0.5, -0.5) + 0.5;
+}
+
+float2 ViewportToTextureUV(float2 ViewportUV)
+{
+	return (ViewRectMin + ViewportUV * ViewSize) * InvTextureSize;
+}
+
+float Hash12(float2 P)
+{
+	return frac(sin(dot(P, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float3 CosineHemisphere(int Index, int Count, float Rotate)
+{
+	float U = (float(Index) + 0.5) / float(max(Count, 1));
+	float Y = sqrt(U);
+	float Radius = sqrt(max(0.0, 1.0 - Y * Y));
+	float Theta = 6.2831853 * frac(float(Index) * 0.61803399 + Rotate);
+	return float3(cos(Theta) * Radius, sin(Theta) * Radius, Y);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+
+	float2 TextureUV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
+	float4 Field = IndirectTexture.SampleLevel(PointClampSampler, TextureUV, 0);
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, TextureUV, 0).r;
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0 || Strength <= 1e-4)
+	{
+		OutIndirect[DispatchThreadId.xy] = Field;
+		return;
+	}
+
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, TextureUV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6)
+	{
+		OutIndirect[DispatchThreadId.xy] = Field;
+		return;
+	}
+	Normal = normalize(Normal);
+
+	float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
+	float3 WorldPos = ReconstructWorldPosition(ViewportUV, DeviceZ);
+
+	float3 Up = abs(Normal.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+	float3 Tangent = normalize(cross(Up, Normal));
+	float3 Bitangent = cross(Normal, Tangent);
+
+	float Rotate = Hash12(WorldPos.xz * 0.07 + WorldPos.y * 0.03);
+	const int Rays = 4;
+	const int Steps = 6;
+	float Thickness = 14.0;
+	float Step = max(MaxDistance, 40.0) / float(Steps);
+	float3 Acc = 0;
+	float HitWeight = 0;
+
+	[unroll]
+	for (int R = 0; R < Rays; R++)
+	{
+		float3 Local = CosineHemisphere(R, Rays, Rotate);
+		float3 Dir = normalize(Tangent * Local.x + Bitangent * Local.y + Normal * Local.z);
+		float T = 6.0 + Rotate * 8.0;
+		bool bHit = false;
+		float3 HitRadiance = 0;
+		float HitDist = MaxDistance;
+
+		[loop]
+		for (int S = 0; S < Steps; S++)
+		{
+			T += Step * (0.75 + 0.35 * float(S) / float(Steps));
+			if (T > MaxDistance)
+			{
+				break;
+			}
+
+			float3 SamplePos = WorldPos + Dir * T;
+			float2 SampleViewport = WorldToViewportUV(SamplePos);
+			if (any(SampleViewport < 0.002) || any(SampleViewport > 0.998))
+			{
+				break;
+			}
+
+			float2 SampleTexUV = ViewportToTextureUV(SampleViewport);
+			float SampleZ = SceneDepthTexture.SampleLevel(LinearClampSampler, SampleTexUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0)
+			{
+				continue;
+			}
+
+			float3 HitPos = ReconstructWorldPosition(SampleViewport, SampleZ);
+			float Along = dot(HitPos - WorldPos, Dir);
+			if (Along < 4.0)
+			{
+				continue;
+			}
+
+			float Delta = Along - T;
+			if (Delta > 0.0 && Delta < Thickness + Step)
+			{
+				float3 HitColor = min(SceneColorTexture.SampleLevel(LinearClampSampler, SampleTexUV, 0).rgb, 6.0);
+				float3 HitN = SceneNormalTexture.SampleLevel(PointClampSampler, SampleTexUV, 0).xyz * 2.0 - 1.0;
+				if (dot(HitN, HitN) > 1e-6)
+				{
+					HitN = normalize(HitN);
+					if (dot(HitN, -Dir) < 0.05)
+					{
+						continue;
+					}
+				}
+				HitRadiance = HitColor;
+				HitDist = Along;
+				bHit = true;
+				break;
+			}
+			if (Delta < -Thickness)
+			{
+				break;
+			}
+		}
+
+		if (bHit)
+		{
+			float DistAtten = rcp(1.0 + HitDist * HitDist * 0.000012);
+			float Lambert = saturate(dot(Normal, Dir));
+			Acc += HitRadiance * Lambert * DistAtten;
+			HitWeight += Lambert;
+		}
+	}
+
+	float3 ScreenGI = HitWeight > 1e-4 ? Acc / float(Rays) : 0.0;
+	ScreenGI *= clamp(Strength, 0.0, 2.0);
+	float ViewDist = length(WorldPos - CameraWorldPos);
+	ScreenGI *= saturate((ViewDist - 12.0) / 28.0);
+	float3 Mixed = Field.rgb + ScreenGI * 0.85;
+	Mixed = clamp(Mixed, 0.0, 16.0);
+	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Mixed)) ? Mixed : Field.rgb, Field.a);
+}

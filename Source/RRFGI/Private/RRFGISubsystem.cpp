@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGISubsystem.h"
 #include "RRFGIVolume.h"
 

@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
@@ -54,19 +56,68 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float ContactStrength = 0.9f;
 
-	/** Edge-aware A-trous wavelet denoise of the GI buffer. Smooths Monte Carlo splotches at runtime. */
-	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
+	/** Master switch for GI denoise. Off skips every denoise pass. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise")
 	bool bDenoise = true;
 
-	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "6"))
-	int32 DenoiseIterations = 5;
+	/** Quick looks. Pick a Try: preset, then switch to Custom to tweak knobs. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise")
+	ERRFGIDenoisePreset DenoisePreset = ERRFGIDenoisePreset::BalancedATrous;
+
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (EditCondition = "bDenoise && DenoisePreset == ERRFGIDenoisePreset::Custom"))
+	ERRFGIDenoiseMethod DenoiseMethod = ERRFGIDenoiseMethod::ATrous;
+
+	/** A-trous / wavelet scales. Bilateral and NLM use 1 pass. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "1", ClampMax = "6", EditCondition = "bDenoise"))
+	int32 DenoiseIterations = 4;
+
+	/** Blend of denoised vs raw GI. 1 = full filter. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "0.0", ClampMax = "1.0", EditCondition = "bDenoise"))
+	float DenoiseStrength = 1.0f;
+
+	/** Bilateral spatial radius in pixels. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "0.5", ClampMax = "8.0", EditCondition = "bDenoise"))
+	float DenoiseSigmaSpatial = 2.5f;
+
+	/** Bilateral / NLM range sigma. Smaller = sharper, more noise. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "0.02", ClampMax = "1.0", EditCondition = "bDenoise"))
+	float DenoiseSigmaRange = 0.18f;
+
+	/** NLM search window radius in pixels (3 = 7x7). Higher is slower. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "1", ClampMax = "5", EditCondition = "bDenoise"))
+	int32 DenoiseSearchRadius = 3;
+
+	/** NLM patch radius (1 = 3x3). */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "1", ClampMax = "2", EditCondition = "bDenoise"))
+	int32 DenoisePatchRadius = 1;
+
+	/** Wavelet coefficient threshold. Higher = smoother, more detail loss. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Denoise", meta = (ClampMin = "0.0", ClampMax = "0.5", EditCondition = "bDenoise"))
+	float DenoiseWaveletThreshold = 0.06f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "16"))
 	int32 MaxDynamicLights = 16;
+
+	/** Screen-space GI (SM5 compute, no RT cores). Adds nearby visible bounce on top of the baked field. Off by default — it can ghost while moving. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
+	bool bScreenSpaceGI = false;
+
+	/** How much visible-screen bounce to add. 0 = baked field only. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "2.0", EditCondition = "bScreenSpaceGI"))
+	float ScreenSpaceGIStrength = 0.7f;
+
+	/** How far screen-space rays travel, in centimeters. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "40.0", ClampMax = "600.0", EditCondition = "bScreenSpaceGI"))
+	float ScreenSpaceGIDistance = 260.0f;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
 	bool bUseSkyLight = true;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Fallback")
 	bool bAllowUnbakedFallback = true;
+
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
+	void ApplyDenoisePreset();
 };

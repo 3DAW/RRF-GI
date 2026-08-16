@@ -1,16 +1,32 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "/Engine/Public/Platform.ush"
 
 Texture2D CurrentIndirect;
 Texture2D HistoryIndirect;
-Texture2D VelocityTexture;
+Texture2D SceneDepthTexture;
 SamplerState LinearClampSampler;
 SamplerState PointClampSampler;
 RWTexture2D<float4> OutIndirect;
 
+float4x4 ClipToTranslatedWorld;
+float4x4 PrevTranslatedWorldToClip;
+float3 PreViewTranslation;
+float3 PrevPreViewTranslation;
 float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+float2 ViewSize;
 int2 TextureSize;
 float TemporalAlpha;
 uint bValidHistory;
+
+float3 ReconstructWorldPosition(float2 ViewportUV, float DeviceZ)
+{
+	float2 ClipXY = ViewportUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
 
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
@@ -33,9 +49,23 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float2 Velocity = VelocityTexture.SampleLevel(PointClampSampler, UV, 0).xy;
-	float2 HistoryUV = UV - Velocity;
-	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0))
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	float2 HistoryUV = UV;
+	float MotionPx = 0.0;
+	if (DeviceZ > 0.0 && DeviceZ < 1.0)
+	{
+		float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
+		float3 WorldPos = ReconstructWorldPosition(ViewportUV, DeviceZ);
+		float4 PrevClip = mul(float4(WorldPos + PrevPreViewTranslation, 1.0), PrevTranslatedWorldToClip);
+		if (PrevClip.w > 1e-4)
+		{
+			float2 PrevViewport = PrevClip.xy / PrevClip.w * float2(0.5, -0.5) + 0.5;
+			HistoryUV = (ViewRectMin + PrevViewport * ViewSize) * InvTextureSize;
+			MotionPx = length((HistoryUV - UV) / max(InvTextureSize, 1e-6));
+		}
+	}
+
+	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 80.0)
 	{
 		OutIndirect[DispatchThreadId.xy] = Current;
 		return;
@@ -63,9 +93,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	float AOReject = saturate(abs(History.a - Current.a) * 8.0);
 	float3 HistoryRGB = clamp(History.rgb, MinC, MaxC);
-	float Alpha = lerp(TemporalAlpha, 1.0, AOReject);
+	float ColorReject = saturate(length(History.rgb - Current.rgb) * 1.6);
+	float AOReject = saturate(abs(History.a - Current.a) * 4.0);
+	float MotionReject = saturate((MotionPx - 8.0) / 24.0);
+	float Alpha = max(TemporalAlpha, max(ColorReject * 0.2, max(AOReject * 0.2, MotionReject)));
+	Alpha = saturate(Alpha);
 	float AO = lerp(History.a, Current.a, Alpha);
-	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), AO);
+	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));
 }

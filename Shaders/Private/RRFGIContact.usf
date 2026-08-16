@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "/Engine/Public/Platform.ush"
 
 Texture2D SceneDepthTexture;
@@ -8,6 +10,7 @@ RWTexture2D<float4> OutIndirect;
 
 float4x4 ClipToTranslatedWorld;
 float3 PreViewTranslation;
+float3 CameraWorldPos;
 float2 InvTextureSize;
 float2 ViewRectMin;
 float2 InvViewSize;
@@ -54,11 +57,19 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	Normal = normalize(Normal);
 	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
+	float ViewDist = length(WorldPos - CameraWorldPos);
+	float CloseFade = saturate((ViewDist - 16.0) / 40.0);
+
+	if (CloseFade <= 1e-3)
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(max(Indirect.rgb, 0.0), saturate(Indirect.a));
+		return;
+	}
 
 	float WorldRadius = max(ContactRadius, 0.25) * 90.0;
-	float Noise = Hash12(float2(DispatchThreadId.xy));
-	float Crease = 0.0;
+	float Noise = Hash12(WorldPos.xz * 0.031 + WorldPos.y * 0.017);
 	float Cavity = 0.0;
+	float WeightSum = 0.0;
 
 	const int Directions = 8;
 	const int Steps = 4;
@@ -70,7 +81,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		[unroll]
 		for (int s = 1; s <= Steps; s++)
 		{
-			float PixelRadius = (float(s) / float(Steps)) * lerp(6.0, 36.0, saturate(ContactRadius));
+			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(ContactRadius));
 			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius)), int2(0, 0), TextureSize - 1);
 			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
 			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
@@ -82,27 +93,36 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
 			float3 VectorToSample = SamplePos - WorldPos;
 			float Distance = length(VectorToSample);
-			if (Distance < 1.0)
+			if (Distance < 1.5 || Distance > WorldRadius)
 			{
 				continue;
 			}
 
-			float Proximity = saturate(1.0 - Distance / WorldRadius);
-			float Soft = Proximity * Proximity;
-			Crease += Soft;
+			float PlaneDist = dot(VectorToSample, Normal);
+			if (abs(PlaneDist) < max(2.0, Distance * 0.1))
+			{
+				continue;
+			}
 
 			float3 SampleDir = VectorToSample / Distance;
-			float Horizon = saturate(dot(Normal, SampleDir) - 0.02);
+			float Horizon = saturate(dot(Normal, SampleDir) - 0.04);
+			float Soft = saturate(1.0 - Distance / WorldRadius);
+			Soft *= Soft;
 			Cavity += Horizon * Soft;
+			WeightSum += Soft;
 		}
 	}
 
-	float InvTaps = 1.0 / float(Directions * Steps);
-	float ScreenAO = saturate(1.0 - Crease * InvTaps * 1.8 - Cavity * InvTaps * 1.1);
+	float ScreenAO = 1.0;
+	if (WeightSum > 1e-4)
+	{
+		ScreenAO = saturate(1.0 - (Cavity / WeightSum) * 1.15);
+	}
 	ScreenAO = pow(ScreenAO, max(AOContrast, 0.5));
+	ScreenAO = lerp(1.0, ScreenAO, CloseFade);
 	ScreenAO = lerp(ScreenAO, 1.0, 0.08);
 
 	float CombinedAO = saturate(saturate(Indirect.a) * ScreenAO);
-	float3 Result = max(Indirect.rgb * lerp(0.45, 1.0, ScreenAO), 0.0);
+	float3 Result = max(Indirect.rgb * lerp(0.55, 1.0, ScreenAO), 0.0);
 	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Result)) ? Result : 0.0, CombinedAO);
 }

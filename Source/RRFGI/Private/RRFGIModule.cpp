@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGIModule.h"
 #include "RRFGIViewExtension.h"
 #include "RRFGIVolume.h"

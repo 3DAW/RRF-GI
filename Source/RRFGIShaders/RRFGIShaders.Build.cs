@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 using UnrealBuildTool;
 using System.IO;
 

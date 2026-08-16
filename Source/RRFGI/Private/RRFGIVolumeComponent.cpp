@@ -1,5 +1,9 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGIVolumeComponent.h"
+#include "RRFGIVolume.h"
 #include "RRFGISceneLights.h"
+#include "RRFGIGpuBake.h"
 #include "RRFGISettings.h"
 #include "RHICommandList.h"
 #include "RenderingThread.h"
@@ -7,12 +11,16 @@
 #include "RHIStaticStates.h"
 #include "TextureResource.h"
 #include "Engine/World.h"
+#include "Engine/Engine.h"
 #include "UObject/UObjectIterator.h"
 #include "Components/SkyLightComponent.h"
 #include "CollisionQueryParams.h"
 #include "Engine/EngineTypes.h"
 #include "Async/ParallelFor.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Templates/Atomic.h"
+#include "Math/Float16.h"
+#include "UObject/Package.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRRFGIBake, Log, All);
 
@@ -51,20 +59,43 @@ namespace RRFGIBake
 		return static_cast<float>(Hash & 0xFFFFu) / 65535.0f;
 	}
 
-	bool TraceVisibility(UWorld* World, const FVector& Start, const FVector& End, const FCollisionQueryParams& Params, FHitResult& OutHit)
+	bool TraceHit(UWorld* World, const FVector& Start, const FVector& End, const FCollisionQueryParams& Params, FHitResult& OutHit)
 	{
+		if (World->LineTraceSingleByChannel(OutHit, Start, End, ECC_WorldStatic, Params))
+		{
+			return true;
+		}
 		return World->LineTraceSingleByChannel(OutHit, Start, End, ECC_Visibility, Params);
 	}
 
 	bool TraceBlocked(UWorld* World, const FVector& Start, const FVector& End, const FCollisionQueryParams& Params)
 	{
-		return World->LineTraceTestByChannel(Start, End, ECC_Visibility, Params);
+		return World->LineTraceTestByChannel(Start, End, ECC_WorldStatic, Params)
+			|| World->LineTraceTestByChannel(Start, End, ECC_Visibility, Params);
 	}
 }
 
 URRFGIVolumeComponent::URRFGIVolumeComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
+}
+
+void URRFGIVolumeComponent::OnRegister()
+{
+	Super::OnRegister();
+	if (HasSavedBake() && !bHasGpuData)
+	{
+		RestoreGpuFromSaved();
+	}
+}
+
+void URRFGIVolumeComponent::PostLoad()
+{
+	Super::PostLoad();
+	if (HasSavedBake())
+	{
+		Resolution = SavedResolution;
+	}
 }
 
 void URRFGIVolumeComponent::BeginPlay()
@@ -74,7 +105,6 @@ void URRFGIVolumeComponent::BeginPlay()
 
 void URRFGIVolumeComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	ReleaseGpuData();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -86,13 +116,13 @@ void URRFGIVolumeComponent::BeginDestroy()
 
 FBox URRFGIVolumeComponent::GetWorldBounds() const
 {
-	if (CapturedWorldBounds.IsValid)
-	{
-		return CapturedWorldBounds;
-	}
 	if (const AActor* Owner = GetOwner())
 	{
 		return Owner->GetComponentsBoundingBox(true);
+	}
+	if (CapturedWorldBounds.IsValid)
+	{
+		return CapturedWorldBounds;
 	}
 	return FBox(ForceInit);
 }
@@ -102,49 +132,477 @@ void URRFGIVolumeComponent::ReleaseGpuData()
 	bHasGpuData = false;
 	IrradianceVolumeRHI.SafeRelease();
 	VisibilityVolumeRHI.SafeRelease();
-	BakePreview.Reset();
+	PreviewIrrReadback.Reset();
+	PreviewVisReadback.Reset();
+	PendingPreviewCopy.Reset();
 }
 
-void URRFGIVolumeComponent::BuildBakePreview(
+namespace
+{
+	float DecodeF16(uint16 Encoded)
+	{
+		FFloat16 Value;
+		Value.Encoded = Encoded;
+		return float(Value);
+	}
+
+	uint16 EncodeF16(float Value)
+	{
+		return FFloat16(Value).Encoded;
+	}
+
+	FLinearColor DecodeIrradiance(const FRRFGISavedVoxel& Voxel)
+	{
+		return FLinearColor(DecodeF16(Voxel.IrrR), DecodeF16(Voxel.IrrG), DecodeF16(Voxel.IrrB), DecodeF16(Voxel.IrrA));
+	}
+
+	FLinearColor DecodeVisibility(const FRRFGISavedVoxel& Voxel)
+	{
+		return FLinearColor(DecodeF16(Voxel.VisR), DecodeF16(Voxel.VisG), DecodeF16(Voxel.VisB), DecodeF16(Voxel.VisA));
+	}
+
+	float PreviewHash(uint32 Index)
+	{
+		uint32 Hash = Index * 747796405u + 2891336453u;
+		Hash = (Hash ^ (Hash >> 16)) * 0x7feb352du;
+		Hash = (Hash ^ (Hash >> 15)) * 0x846ca68bu;
+		return static_cast<float>(Hash & 0xFFFFu) / 65535.0f;
+	}
+
+	constexpr uint32 RRFGIBakeMagic = 0x31464752u;
+	constexpr int32 RRFGIBakeHeaderBytes = 12;
+	constexpr int32 RRFGIBakeVoxelBytes = 20;
+}
+
+void URRFGIVolumeComponent::MarkOwnerDirty() const
+{
+	if (AActor* Owner = GetOwner())
+	{
+		Owner->MarkPackageDirty();
+	}
+}
+
+void URRFGIVolumeComponent::CompactSavedVoxels(
 	const TArray<FFloat16Color>& Irradiance,
 	const TArray<FFloat16Color>& Visibility,
-	const FBox& WorldBounds,
 	int32 Dim)
 {
-	BakePreview.Reset();
-	const int32 Stride = FMath::Max(Dim / 16, 1);
-	BakePreview.Reserve((Dim / Stride + 1) * (Dim / Stride + 1) * (Dim / Stride + 1));
-
-	for (int32 Z = 0; Z < Dim; Z += Stride)
+	SavedVoxels.Reset();
+	SavedBakeBlob.Reset();
+	SavedResolution = FIntVector(Dim, Dim, Dim);
+	const int32 Count = Dim * Dim * Dim;
+	if (Irradiance.Num() != Count || Visibility.Num() != Count)
 	{
-		for (int32 Y = 0; Y < Dim; Y += Stride)
+		return;
+	}
+
+	SavedVoxels.Reserve(Count / 8);
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		const FLinearColor Irr = FLinearColor(Irradiance[Index]);
+		if (Irr.A < 0.5f)
 		{
-			for (int32 X = 0; X < Dim; X += Stride)
+			continue;
+		}
+		const FLinearColor Vis = FLinearColor(Visibility[Index]);
+		FRRFGISavedVoxel Voxel;
+		Voxel.Index = static_cast<uint32>(Index);
+		Voxel.IrrR = EncodeF16(Irr.R);
+		Voxel.IrrG = EncodeF16(Irr.G);
+		Voxel.IrrB = EncodeF16(Irr.B);
+		Voxel.IrrA = EncodeF16(Irr.A);
+		Voxel.VisR = EncodeF16(Vis.R);
+		Voxel.VisG = EncodeF16(Vis.G);
+		Voxel.VisB = EncodeF16(Vis.B);
+		Voxel.VisA = EncodeF16(Vis.A);
+		SavedVoxels.Add(Voxel);
+	}
+	PackSavedBakeBlob();
+}
+
+void URRFGIVolumeComponent::ScatterSavedVoxels(
+	TArray<FFloat16Color>& OutIrradiance,
+	TArray<FFloat16Color>& OutVisibility) const
+{
+	const int32 Dim = SavedResolution.X;
+	const int32 Count = Dim * Dim * Dim;
+	OutIrradiance.SetNumZeroed(Count);
+	OutVisibility.SetNumZeroed(Count);
+	for (const FRRFGISavedVoxel& Voxel : SavedVoxels)
+	{
+		if (Voxel.Index >= static_cast<uint32>(Count))
+		{
+			continue;
+		}
+		OutIrradiance[Voxel.Index] = FFloat16Color(DecodeIrradiance(Voxel));
+		OutVisibility[Voxel.Index] = FFloat16Color(DecodeVisibility(Voxel));
+	}
+}
+
+int32 URRFGIVolumeComponent::GetSavedVoxelCount() const
+{
+	if (SavedBakeBlob.Num() >= RRFGIBakeHeaderBytes)
+	{
+		uint32 Count = 0;
+		FMemory::Memcpy(&Count, SavedBakeBlob.GetData() + 8, sizeof(uint32));
+		return static_cast<int32>(Count);
+	}
+	return SavedVoxels.Num();
+}
+
+void URRFGIVolumeComponent::PackSavedBakeBlob()
+{
+	const uint32 Dim = static_cast<uint32>(FMath::Max(SavedResolution.X, 0));
+	const uint32 Count = static_cast<uint32>(SavedVoxels.Num());
+	SavedBakeBlob.SetNumUninitialized(RRFGIBakeHeaderBytes + static_cast<int32>(Count) * RRFGIBakeVoxelBytes);
+	uint8* Blob = SavedBakeBlob.GetData();
+	const uint32 Header[3] = { RRFGIBakeMagic, Dim, Count };
+	FMemory::Memcpy(Blob, Header, sizeof(Header));
+	uint8* Record = Blob + RRFGIBakeHeaderBytes;
+	for (const FRRFGISavedVoxel& Voxel : SavedVoxels)
+	{
+		FMemory::Memcpy(Record, &Voxel.Index, sizeof(uint32));
+		const uint16 Fields[8] = { Voxel.IrrR, Voxel.IrrG, Voxel.IrrB, Voxel.IrrA, Voxel.VisR, Voxel.VisG, Voxel.VisB, Voxel.VisA };
+		FMemory::Memcpy(Record + 4, Fields, sizeof(Fields));
+		Record += RRFGIBakeVoxelBytes;
+	}
+}
+
+bool URRFGIVolumeComponent::UnpackSavedBakeBlob()
+{
+	if (SavedBakeBlob.Num() < RRFGIBakeHeaderBytes)
+	{
+		return SavedVoxels.Num() > 0;
+	}
+
+	uint32 Header[3] = { 0, 0, 0 };
+	FMemory::Memcpy(Header, SavedBakeBlob.GetData(), sizeof(Header));
+	if (Header[0] != RRFGIBakeMagic || Header[1] < 8 || Header[2] == 0)
+	{
+		return SavedVoxels.Num() > 0;
+	}
+
+	const int32 Count = static_cast<int32>(Header[2]);
+	if (SavedBakeBlob.Num() < RRFGIBakeHeaderBytes + Count * RRFGIBakeVoxelBytes)
+	{
+		UE_LOG(LogRRFGIBake, Error, TEXT("RRF-GI saved bake blob is truncated."));
+		return false;
+	}
+
+	SavedResolution = FIntVector(static_cast<int32>(Header[1]), static_cast<int32>(Header[1]), static_cast<int32>(Header[1]));
+	SavedVoxels.SetNumUninitialized(Count);
+	const uint8* Record = SavedBakeBlob.GetData() + RRFGIBakeHeaderBytes;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		FRRFGISavedVoxel& Voxel = SavedVoxels[Index];
+		FMemory::Memcpy(&Voxel.Index, Record, sizeof(uint32));
+		uint16 Fields[8];
+		FMemory::Memcpy(Fields, Record + 4, sizeof(Fields));
+		Voxel.IrrR = Fields[0];
+		Voxel.IrrG = Fields[1];
+		Voxel.IrrB = Fields[2];
+		Voxel.IrrA = Fields[3];
+		Voxel.VisR = Fields[4];
+		Voxel.VisG = Fields[5];
+		Voxel.VisB = Fields[6];
+		Voxel.VisA = Fields[7];
+		Record += RRFGIBakeVoxelBytes;
+	}
+	return true;
+}
+
+void URRFGIVolumeComponent::RestoreGpuFromSaved()
+{
+	if (!HasSavedBake())
+	{
+		return;
+	}
+
+	if (SavedVoxels.Num() == 0 && !UnpackSavedBakeBlob())
+	{
+		return;
+	}
+
+	Resolution = SavedResolution;
+	TArray<FFloat16Color> Irradiance;
+	TArray<FFloat16Color> Visibility;
+	ScatterSavedVoxels(Irradiance, Visibility);
+	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
+	bHasGpuData = true;
+
+	const ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
+	RebuildBakePreview(Volume ? Volume->PreviewSettings : FRRFGIPreviewSettings());
+	SavedVoxels.Empty();
+}
+
+void URRFGIVolumeComponent::RebuildBakePreview(const FRRFGIPreviewSettings& Preview)
+{
+	if (PreviewGridDim > 1
+		&& PreviewGridIrradiance.Num() == PreviewGridDim * PreviewGridDim * PreviewGridDim
+		&& PreviewGridVisibility.Num() == PreviewGridIrradiance.Num())
+	{
+		BuildBakePreviewFromDense(PreviewGridIrradiance, PreviewGridVisibility, PreviewGridDim, Preview);
+		return;
+	}
+
+	BakePreview.Reset();
+	const int32 Dim = SavedResolution.X;
+	if (Dim < 2 || SavedVoxels.Num() == 0)
+	{
+		return;
+	}
+
+	const int32 Count = Dim * Dim * Dim;
+	TBitArray<> Valid;
+	Valid.Init(false, Count);
+	for (const FRRFGISavedVoxel& Voxel : SavedVoxels)
+	{
+		if (Voxel.Index < static_cast<uint32>(Count))
+		{
+			Valid[Voxel.Index] = true;
+		}
+	}
+
+	auto NeighborValid = [&](int32 X, int32 Y, int32 Z) -> bool
+	{
+		if (X < 0 || Y < 0 || Z < 0 || X >= Dim || Y >= Dim || Z >= Dim)
+		{
+			return false;
+		}
+		return Valid[X + Y * Dim + Z * Dim * Dim];
+	};
+
+	const int32 MaxPoints = FMath::Clamp(Preview.MaxPoints, 1000, 80000);
+	BakePreview.Reserve(FMath::Min(MaxPoints, SavedVoxels.Num()));
+	for (const FRRFGISavedVoxel& Voxel : SavedVoxels)
+	{
+		if (BakePreview.Num() >= MaxPoints)
+		{
+			break;
+		}
+		const int32 Index = static_cast<int32>(Voxel.Index);
+		const int32 X = Index % Dim;
+		const int32 Y = (Index / Dim) % Dim;
+		const int32 Z = Index / (Dim * Dim);
+		int32 AxisHits = 0;
+		if (NeighborValid(X - 1, Y, Z) || NeighborValid(X + 1, Y, Z))
+		{
+			++AxisHits;
+		}
+		if (NeighborValid(X, Y - 1, Z) || NeighborValid(X, Y + 1, Z))
+		{
+			++AxisHits;
+		}
+		if (NeighborValid(X, Y, Z - 1) || NeighborValid(X, Y, Z + 1))
+		{
+			++AxisHits;
+		}
+
+		ERRFGIPreviewClass Class = ERRFGIPreviewClass::Wall;
+		float Density = Preview.WallDensity;
+		if (AxisHits <= 1)
+		{
+			Class = ERRFGIPreviewClass::Corner;
+			Density = Preview.CornerDensity;
+		}
+		else if (AxisHits == 2)
+		{
+			Class = ERRFGIPreviewClass::Edge;
+			Density = Preview.EdgeDensity;
+		}
+		if (PreviewHash(Voxel.Index) > Density)
+		{
+			continue;
+		}
+
+		FRRFGIBakePreviewPoint Point;
+		Point.LocalUVW = FVector(
+			(static_cast<float>(X) + 0.5f) / Dim,
+			(static_cast<float>(Y) + 0.5f) / Dim,
+			(static_cast<float>(Z) + 0.5f) / Dim);
+		Point.Irradiance = DecodeIrradiance(Voxel);
+		Point.AmbientOcclusion = FMath::Clamp(DecodeVisibility(Voxel).A, 0.0f, 1.0f);
+		Point.Class = Class;
+		BakePreview.Add(Point);
+	}
+}
+
+void URRFGIVolumeComponent::BuildBakePreviewFromDense(
+	const TArray<FFloat16Color>& Irradiance,
+	const TArray<FFloat16Color>& Visibility,
+	int32 Dim,
+	const FRRFGIPreviewSettings& Preview)
+{
+	BakePreview.Reset();
+	const int32 Count = Dim * Dim * Dim;
+	if (Dim < 2 || Irradiance.Num() != Count || Visibility.Num() != Count)
+	{
+		return;
+	}
+
+	auto IsValid = [&](int32 X, int32 Y, int32 Z) -> bool
+	{
+		if (X < 0 || Y < 0 || Z < 0 || X >= Dim || Y >= Dim || Z >= Dim)
+		{
+			return false;
+		}
+		return FLinearColor(Irradiance[X + Y * Dim + Z * Dim * Dim]).A >= 0.5f;
+	};
+
+	const int32 MaxPoints = FMath::Clamp(Preview.MaxPoints, 1000, 80000);
+	const int32 Step = FMath::Max(Dim / 32, 1);
+	BakePreview.Reserve(FMath::Min(MaxPoints, 32 * 32 * 32));
+	for (int32 Z = 0; Z < Dim && BakePreview.Num() < MaxPoints; Z += Step)
+	{
+		for (int32 Y = 0; Y < Dim && BakePreview.Num() < MaxPoints; Y += Step)
+		{
+			for (int32 X = 0; X < Dim && BakePreview.Num() < MaxPoints; X += Step)
 			{
 				const int32 Index = X + Y * Dim + Z * Dim * Dim;
-				const FVector Local(
+				const FLinearColor Irr = FLinearColor(Irradiance[Index]);
+				const bool bValid = Irr.A >= 0.5f;
+				ERRFGIPreviewClass Class = ERRFGIPreviewClass::Empty;
+				float Density = Preview.EmptyDensity;
+				if (bValid)
+				{
+					int32 AxisHits = 0;
+					if (IsValid(X - 1, Y, Z) || IsValid(X + 1, Y, Z))
+					{
+						++AxisHits;
+					}
+					if (IsValid(X, Y - 1, Z) || IsValid(X, Y + 1, Z))
+					{
+						++AxisHits;
+					}
+					if (IsValid(X, Y, Z - 1) || IsValid(X, Y, Z + 1))
+					{
+						++AxisHits;
+					}
+					Class = ERRFGIPreviewClass::Wall;
+					Density = FMath::Max(Preview.WallDensity, 0.35f);
+					if (AxisHits <= 1)
+					{
+						Class = ERRFGIPreviewClass::Corner;
+						Density = FMath::Max(Preview.CornerDensity, 0.85f);
+					}
+					else if (AxisHits == 2)
+					{
+						Class = ERRFGIPreviewClass::Edge;
+						Density = FMath::Max(Preview.EdgeDensity, 0.55f);
+					}
+				}
+				if (!bValid)
+				{
+					if (Density <= 0.0f || PreviewHash(static_cast<uint32>(Index)) > Density)
+					{
+						continue;
+					}
+				}
+
+				FRRFGIBakePreviewPoint Point;
+				Point.LocalUVW = FVector(
 					(static_cast<float>(X) + 0.5f) / Dim,
 					(static_cast<float>(Y) + 0.5f) / Dim,
 					(static_cast<float>(Z) + 0.5f) / Dim);
-				FRRFGIBakePreviewPoint Point;
-				Point.Position = WorldBounds.Min + Local * (WorldBounds.Max - WorldBounds.Min);
-				Point.Irradiance = FLinearColor(Irradiance[Index]);
+				Point.Irradiance = Irr;
 				Point.AmbientOcclusion = FMath::Clamp(FLinearColor(Visibility[Index]).A, 0.0f, 1.0f);
+				Point.Class = Class;
 				BakePreview.Add(Point);
 			}
 		}
 	}
 }
 
-void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings)
+void URRFGIVolumeComponent::PollPreviewReadback(const FRRFGIPreviewSettings& Preview)
 {
-	const int32 Dim = FMath::Clamp(Settings.Resolution, 8, 256);
-	Resolution = FIntVector(Dim, Dim, Dim);
+	if (PendingPreviewCopy.IsValid() && FPlatformAtomics::AtomicRead(&PendingPreviewCopy->bDone) != 0)
+	{
+		PreviewGridIrradiance = MoveTemp(PendingPreviewCopy->Irradiance);
+		PreviewGridVisibility = MoveTemp(PendingPreviewCopy->Visibility);
+		PreviewGridDim = PendingPreviewCopy->Dim;
+		PendingPreviewCopy.Reset();
+		BuildBakePreviewFromDense(PreviewGridIrradiance, PreviewGridVisibility, PreviewGridDim, Preview);
+		UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI preview ready: %d points."), BakePreview.Num());
+		return;
+	}
 
-	TArray<FFloat16Color> Irradiance;
-	TArray<FFloat16Color> Visibility;
-	Irradiance.SetNumZeroed(Dim * Dim * Dim);
-	Visibility.SetNumZeroed(Dim * Dim * Dim);
+	if (!PreviewIrrReadback.IsValid() || !PreviewVisReadback.IsValid() || PreviewReadbackCount <= 0)
+	{
+		return;
+	}
+	if (!PreviewIrrReadback->IsReady() || !PreviewVisReadback->IsReady())
+	{
+		return;
+	}
+
+	const int32 Count = PreviewReadbackCount;
+	const int32 Dim = PreviewGridDim;
+	const uint32 Bytes = static_cast<uint32>(Count * sizeof(FVector4f));
+	TSharedPtr<FRHIGPUBufferReadback> IrrReadback = PreviewIrrReadback;
+	TSharedPtr<FRHIGPUBufferReadback> VisReadback = PreviewVisReadback;
+	PreviewIrrReadback.Reset();
+	PreviewVisReadback.Reset();
+
+	TSharedPtr<FPreviewCopy> Copy = MakeShared<FPreviewCopy>();
+	Copy->Dim = Dim;
+	PendingPreviewCopy = Copy;
+
+	ENQUEUE_RENDER_COMMAND(RRFGILockPreview)(
+		[Copy, IrrReadback, VisReadback, Count, Bytes](FRHICommandListImmediate&)
+		{
+			Copy->Irradiance.SetNumUninitialized(Count);
+			Copy->Visibility.SetNumUninitialized(Count);
+			if (const FVector4f* IrrPtr = static_cast<const FVector4f*>(IrrReadback->Lock(Bytes)))
+			{
+				for (int32 i = 0; i < Count; ++i)
+				{
+					Copy->Irradiance[i] = FFloat16Color(FLinearColor(IrrPtr[i].X, IrrPtr[i].Y, IrrPtr[i].Z, IrrPtr[i].W));
+				}
+			}
+			IrrReadback->Unlock();
+			if (const FVector4f* VisPtr = static_cast<const FVector4f*>(VisReadback->Lock(Bytes)))
+			{
+				for (int32 i = 0; i < Count; ++i)
+				{
+					Copy->Visibility[i] = FFloat16Color(FLinearColor(VisPtr[i].X, VisPtr[i].Y, VisPtr[i].Z, VisPtr[i].W));
+				}
+			}
+			VisReadback->Unlock();
+			FPlatformAtomics::InterlockedExchange(&Copy->bDone, 1);
+		});
+}
+
+bool URRFGIVolumeComponent::StoreCapturedGI(const FRRFGIPreviewSettings& Preview)
+{
+	(void)Preview;
+	if (!bHasGpuData || !IrradianceVolumeRHI.IsValid())
+	{
+		return HasSavedBake();
+	}
+
+	TArray<uint8> Blob;
+	if (!RRFGIReadbackGpuBake(IrradianceVolumeRHI, VisibilityVolumeRHI, Resolution.X, Blob))
+	{
+		return HasSavedBake();
+	}
+
+	SavedBakeBlob = MoveTemp(Blob);
+	SavedResolution = Resolution;
+	SavedVoxels.Empty();
+	MarkOwnerDirty();
+	return SavedBakeBlob.Num() > 12;
+}
+
+void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview)
+{
+	const int32 RequestedDim = RRFGIRequestedBakeDim(Settings.Resolution);
+	const int32 Dim = RRFGIGpuVolumeDim(RequestedDim);
+	Resolution = FIntVector(Dim, Dim, Dim);
+	if (RequestedDim != Dim && GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 3, 8.0f, FColor::Orange,
+			FString::Printf(TEXT("RRF-GI: resolution %d clamped to %d (GPU volume VRAM). 512 is the dense max."), RequestedDim, Dim));
+	}
 
 	UWorld* World = GetWorld();
 	AActor* Owner = GetOwner();
@@ -174,17 +632,98 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		}
 
 		LightCount = RRFGIGatherSceneLights(World, PackedLights, MaxLights, BounceScale);
-		UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI Monte Carlo bake: %d^3, %d rays, %d lights, ray %.0f cm."),
-			Dim, SampleCount, LightCount, RayLength);
+		UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI bake: %d^3, %d rays, %d lights, device %s."),
+			Dim, SampleCount, LightCount, Settings.BakeDevice == ERRFGIBakeDevice::GPU ? TEXT("GPU") : TEXT("CPU"));
 	}
+
+	if (Settings.BakeDevice == ERRFGIBakeDevice::GPU && World)
+	{
+		const double StartTime = FPlatformTime::Seconds();
+		FTextureRHIRef GpuIrradiance;
+		FTextureRHIRef GpuVisibility;
+		const bool bGpuOk = RRFGIRunGpuBake(
+			World,
+			GetOwner(),
+			WorldBounds,
+			Settings,
+			PackedLights,
+			LightCount,
+			SkyColor,
+			GpuIrradiance,
+			GpuVisibility);
+		const double ElapsedMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+		if (bGpuOk && GpuIrradiance.IsValid())
+		{
+			UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI GPU bake finished in %.0f ms."), ElapsedMs);
+			if (GEngine)
+			{
+				GEngine->AddOnScreenDebugMessage(0x52464749, 8.0f, FColor::Cyan,
+					FString::Printf(TEXT("RRF-GI GPU bake %.0f ms (%d^3). Switch Bake Device to CPU to compare."), ElapsedMs, Dim));
+			}
+			CapturedWorldBounds = WorldBounds;
+			const FVector Extent = WorldBounds.GetExtent();
+			WorldToVolumeScale = FVector4f(
+				1.0f / FMath::Max(static_cast<float>(Extent.X * 2.0), 1.0f),
+				1.0f / FMath::Max(static_cast<float>(Extent.Y * 2.0), 1.0f),
+				1.0f / FMath::Max(static_cast<float>(Extent.Z * 2.0), 1.0f),
+				1.0f);
+			WorldToVolumeBias = FVector4f(
+				static_cast<float>(-WorldBounds.Min.X),
+				static_cast<float>(-WorldBounds.Min.Y),
+				static_cast<float>(-WorldBounds.Min.Z),
+				0.0f);
+			IrradianceVolumeRHI = GpuIrradiance;
+			VisibilityVolumeRHI = GpuVisibility;
+			BakePreview.Reset();
+			RRFGIEnqueuePreviewReadback(
+				IrradianceVolumeRHI,
+				VisibilityVolumeRHI,
+				Dim,
+				PreviewIrrReadback,
+				PreviewVisReadback,
+				PreviewGridDim,
+				PreviewReadbackCount);
+			bHasGpuData = true;
+			UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI GPU bake ready. Preview dots fill in on the next frames. Click Store GI to keep the bake."));
+			return;
+		}
+		UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI GPU bake failed (%.0f ms). Not falling back to CPU (that freezes the editor)."), ElapsedMs);
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(0x52464749, 8.0f, FColor::Red,
+				TEXT("RRF-GI GPU bake failed. Check Output Log. CPU fallback is disabled."));
+		}
+		if (Settings.BakeDevice == ERRFGIBakeDevice::GPU)
+		{
+			return;
+		}
+	}
+
+	TArray<FFloat16Color> Irradiance;
+	TArray<FFloat16Color> Visibility;
+	Irradiance.SetNumZeroed(Dim * Dim * Dim);
+	Visibility.SetNumZeroed(Dim * Dim * Dim);
 
 	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(RRFGIBake), false, Owner);
 	TraceParams.bReturnPhysicalMaterial = false;
 
 	const FVector VolumeMin = WorldBounds.Min;
 	const FVector VolumeSize = WorldBounds.Max - WorldBounds.Min;
+	const float VoxelSize = FMath::Max3(VolumeSize.X, VolumeSize.Y, VolumeSize.Z) / static_cast<float>(Dim);
 	const bool bMonteCarlo = Settings.bMonteCarlo && World != nullptr;
 	const bool bSoftShadows = Settings.bSoftAreaShadows;
+	const bool bSurfaceOnly = Settings.bSurfaceVoxelsOnly;
+	const float ShellRadius = FMath::Max(Settings.SurfaceShellCm, VoxelSize * 1.25f);
+	TAtomic<int32> BakedCount{0};
+	TAtomic<int32> EmptyCount{0};
+	TAtomic<int32> SolidCount{0};
+
+	auto WriteInvalid = [&](int32 Index)
+	{
+		const FLinearColor Invalid(0.0f, 0.0f, 0.0f, 0.0f);
+		Irradiance[Index] = FFloat16Color(Invalid);
+		Visibility[Index] = FFloat16Color(Invalid);
+	};
 
 	auto BakeCell = [&](int32 X, int32 Y, int32 Z)
 	{
@@ -193,12 +732,13 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			(static_cast<float>(X) + 0.5f) / Dim,
 			(static_cast<float>(Y) + 0.5f) / Dim,
 			(static_cast<float>(Z) + 0.5f) / Dim);
-		const FVector WorldPos = VolumeMin + Local * VolumeSize;
-		const FVector3f WorldPos3(WorldPos);
+		FVector WorldPos = VolumeMin + Local * VolumeSize;
+		FVector3f WorldPos3(WorldPos);
 
 		if (!bMonteCarlo)
 		{
 			FLinearColor Cell = SkyColor * 0.25f;
+			Cell.A = 1.0f;
 			FVector3f DominantDir = FVector3f::UpVector;
 			float DominantWeight = 0.0f;
 			for (int32 LightIndex = 0; LightIndex < LightCount; ++LightIndex)
@@ -220,6 +760,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 					DominantDir = L;
 				}
 			}
+			Cell.A = 1.0f;
 			Irradiance[Index] = FFloat16Color(Cell);
 			Visibility[Index] = FFloat16Color(FLinearColor(
 				DominantDir.X * 0.5f + 0.5f,
@@ -236,23 +777,45 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		};
 
 		int32 SolidHits = 0;
-		float MinCardinalDist = RayLength;
+		int32 ShellHits = 0;
+		float MinCardinalDist = ShellRadius;
+		FVector InwardNormal = FVector::ZeroVector;
 		for (int32 C = 0; C < 6; ++C)
 		{
 			FHitResult Hit;
-			const FVector End = WorldPos + Cardinal[C] * 6.0f;
-			if (RRFGIBake::TraceVisibility(World, WorldPos, End, TraceParams, Hit))
+			if (RRFGIBake::TraceHit(World, WorldPos, WorldPos + Cardinal[C] * ShellRadius, TraceParams, Hit))
 			{
-				++SolidHits;
-				MinCardinalDist = FMath::Min(MinCardinalDist, Hit.Distance);
+				++ShellHits;
+				if (Hit.Distance < VoxelSize * 0.65f)
+				{
+					++SolidHits;
+				}
+				if (Hit.Distance < MinCardinalDist)
+				{
+					MinCardinalDist = Hit.Distance;
+					InwardNormal += Hit.ImpactNormal;
+				}
 			}
 		}
 
 		if (SolidHits >= 4)
 		{
-			Irradiance[Index] = FFloat16Color(FLinearColor::Black);
-			Visibility[Index] = FFloat16Color(FLinearColor(0.5f, 0.5f, 1.0f, 0.0f));
+			WriteInvalid(Index);
+			SolidCount++;
 			return;
+		}
+
+		if (bSurfaceOnly && ShellHits == 0)
+		{
+			WriteInvalid(Index);
+			EmptyCount++;
+			return;
+		}
+
+		if (!InwardNormal.IsNearlyZero())
+		{
+			WorldPos += InwardNormal.GetSafeNormal() * 4.0f;
+			WorldPos3 = FVector3f(WorldPos);
 		}
 
 		float OcclusionSum = 0.0f;
@@ -267,14 +830,14 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			const FVector Start = WorldPos + RayDir * 1.5f;
 			const FVector End = WorldPos + RayDir * RayLength;
 			FHitResult Hit;
-			if (RRFGIBake::TraceVisibility(World, Start, End, TraceParams, Hit))
+			if (RRFGIBake::TraceHit(World, Start, End, TraceParams, Hit))
 			{
 				const float T = FMath::Clamp(Hit.Distance / RayLength, 0.0f, 1.0f);
 				OcclusionSum += 1.0f - T;
 				const float Ndot = FMath::Clamp(FVector::DotProduct(-RayDir, Hit.ImpactNormal), 0.0f, 1.0f);
-				IrradianceSum += SkyColor * (0.18f * Ndot * T);
+				IrradianceSum += SkyColor * (0.12f * Ndot * T);
 			}
-			else
+			else if (Settings.bIncludeSky && RayDir.Z > 0.45f)
 			{
 				IrradianceSum += SkyColor;
 			}
@@ -282,7 +845,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 
 		const float InvSamples = 1.0f / static_cast<float>(SampleCount);
 		float AO = 1.0f - (OcclusionSum * InvSamples);
-		const float Proximity = FMath::Clamp(MinCardinalDist / FMath::Max(RayLength * 0.35f, 1.0f), 0.0f, 1.0f);
+		const float Proximity = FMath::Clamp(MinCardinalDist / FMath::Max(ShellRadius * 0.5f, 1.0f), 0.0f, 1.0f);
 		AO *= FMath::Lerp(0.15f, 1.0f, Proximity);
 		AO = FMath::Pow(FMath::Clamp(AO, 0.0f, 1.0f), AOContrast);
 		IrradianceSum *= InvSamples;
@@ -357,6 +920,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		IrradianceSum.R = FMath::Clamp(IrradianceSum.R, 0.0f, 16.0f);
 		IrradianceSum.G = FMath::Clamp(IrradianceSum.G, 0.0f, 16.0f);
 		IrradianceSum.B = FMath::Clamp(IrradianceSum.B, 0.0f, 16.0f);
+		IrradianceSum.A = 1.0f;
 
 		Irradiance[Index] = FFloat16Color(IrradianceSum);
 		Visibility[Index] = FFloat16Color(FLinearColor(
@@ -364,11 +928,12 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			DominantDir.Y * 0.5f + 0.5f,
 			DominantDir.Z * 0.5f + 0.5f,
 			AO));
+		BakedCount++;
 	};
 
 	if (bMonteCarlo)
 	{
-		FScopedSlowTask SlowTask(Dim, NSLOCTEXT("RRFGI", "MonteCarloBake", "RRF-GI Monte Carlo bake (corners, occlusion, soft shadows)"));
+		FScopedSlowTask SlowTask(Dim, NSLOCTEXT("RRFGI", "MonteCarloBake", "RRF-GI surface-voxel bake"));
 		SlowTask.MakeDialog(true);
 		for (int32 Z = 0; Z < Dim; ++Z)
 		{
@@ -419,9 +984,16 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		BlurVolumeField(Irradiance, Visibility, Dim);
 	}
 
-	BuildBakePreview(Irradiance, Visibility, WorldBounds, Dim);
+	CompactSavedVoxels(Irradiance, Visibility, Dim);
+	RebuildBakePreview(Preview);
+	SavedVoxels.Empty();
 	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
 	bHasGpuData = true;
+	MarkOwnerDirty();
+
+	UE_LOG(LogRRFGIBake, Display,
+		TEXT("RRF-GI bake done: %d surface voxels, %d empty skipped, %d solid skipped (grid %d^3)."),
+		BakedCount.Load(), EmptyCount.Load(), SolidCount.Load(), Dim);
 }
 
 void URRFGIVolumeComponent::BlurVolumeField(TArray<FFloat16Color>& Irradiance, TArray<FFloat16Color>& Visibility, int32 Dim)
@@ -451,16 +1023,16 @@ void URRFGIVolumeComponent::BlurVolumeField(TArray<FFloat16Color>& Irradiance, T
 				for (int32 X = 0; X < Dim; ++X)
 				{
 					const int32 Center = IndexOf(X, Y, Z);
-					const float CenterAO = FLinearColor(Visibility[Center]).A;
-					if (CenterAO <= 0.02f)
+					const float CenterValid = FLinearColor(Irradiance[Center]).A;
+					if (CenterValid < 0.5f)
 					{
 						IrradianceBlur[Center] = Irradiance[Center];
 						VisibilityBlur[Center] = Visibility[Center];
 						continue;
 					}
 
-					FLinearColor Irr = FLinearColor::Transparent;
-					FLinearColor Vis = FLinearColor::Transparent;
+					FLinearColor Irr = FLinearColor(0, 0, 0, 0);
+					FLinearColor Vis = FLinearColor(0, 0, 0, 0);
 					float WeightSum = 0.0f;
 					for (int32 K = 0; K < 3; ++K)
 					{
@@ -469,19 +1041,21 @@ void URRFGIVolumeComponent::BlurVolumeField(TArray<FFloat16Color>& Irradiance, T
 						const int32 SY = Axis == 1 ? Y + Offset : Y;
 						const int32 SZ = Axis == 2 ? Z + Offset : Z;
 						const int32 SampleIndex = IndexOf(SX, SY, SZ);
-						const FLinearColor SampleVis(Visibility[SampleIndex]);
-						if (SampleVis.A <= 0.02f)
+						const FLinearColor SampleIrr(Irradiance[SampleIndex]);
+						if (SampleIrr.A < 0.5f)
 						{
 							continue;
 						}
-						const float W = Kernel[K] * SampleVis.A;
-						Irr += FLinearColor(Irradiance[SampleIndex]) * W;
-						Vis += SampleVis * W;
+						const float W = Kernel[K];
+						Irr += SampleIrr * W;
+						Vis += FLinearColor(Visibility[SampleIndex]) * W;
 						WeightSum += W;
 					}
 					if (WeightSum > 1e-4f)
 					{
-						IrradianceBlur[Center] = FFloat16Color(Irr / WeightSum);
+						FLinearColor OutIrr = Irr / WeightSum;
+						OutIrr.A = 1.0f;
+						IrradianceBlur[Center] = FFloat16Color(OutIrr);
 						VisibilityBlur[Center] = FFloat16Color(Vis / WeightSum);
 					}
 				}

@@ -1,3 +1,5 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
 #include "RRFGIShadersModule.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/Paths.h"

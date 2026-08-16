@@ -1,0 +1,285 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> Occupancy;
+RWTexture3D<float4> OutIrradiance;
+RWTexture3D<float4> OutVisibility;
+float4 LightPosRadius[16];
+float4 LightColorSpot[16];
+float4 LightDirType[16];
+float3 VolumeWorldMin;
+float3 VolumeWorldSize;
+float3 SkyColor;
+int3 VolumeDim;
+int3 OccupancyDim;
+uint LightCount;
+uint SampleCount;
+uint bSurfaceOnly;
+uint bIncludeSky;
+uint bSoftShadows;
+float RayLength;
+float ShellCm;
+float AOContrast;
+
+int OccupancyIndex(int3 C)
+{
+	C = clamp(C, int3(0, 0, 0), OccupancyDim - 1);
+	return C.x + C.y * OccupancyDim.x + C.z * OccupancyDim.x * OccupancyDim.y;
+}
+
+uint Occupied(int3 C)
+{
+	if (any(C < 0) || any(C >= OccupancyDim))
+	{
+		return 0;
+	}
+	return Occupancy[OccupancyIndex(C)];
+}
+
+float3 FibonacciSphere(int Index, int Count)
+{
+	const float Phi = 3.14159265 * (3.0 - sqrt(5.0));
+	float Y = 1.0 - ((float(Index) + 0.5) / float(max(Count, 1))) * 2.0;
+	float Radius = sqrt(max(0.0, 1.0 - Y * Y));
+	float Theta = Phi * float(Index);
+	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
+}
+
+float Hash01(uint Index, uint Salt)
+{
+	uint H = Index * 747796405u + Salt * 2891336453u;
+	H = (H ^ (H >> 16)) * 0x7feb352du;
+	H = (H ^ (H >> 15)) * 0x846ca68bu;
+	return float(H & 0xFFFFu) / 65535.0;
+}
+
+bool DDAHit(float3 Origin, float3 Dir, float MaxDist, out float HitDist)
+{
+	float3 Size = max(VolumeWorldSize, 1.0);
+	float3 InvVoxel = float3(OccupancyDim) / Size;
+	float3 Pos = (Origin - VolumeWorldMin) * InvVoxel;
+	int3 Cell = int3(floor(Pos));
+	int3 Step = int3(sign(Dir));
+	float3 TDelta = abs(1.0 / max(abs(Dir * InvVoxel), 1e-5));
+	float3 TMax;
+	TMax.x = Step.x >= 0 ? (float(Cell.x + 1) - Pos.x) : (Pos.x - float(Cell.x));
+	TMax.y = Step.y >= 0 ? (float(Cell.y + 1) - Pos.y) : (Pos.y - float(Cell.y));
+	TMax.z = Step.z >= 0 ? (float(Cell.z + 1) - Pos.z) : (Pos.z - float(Cell.z));
+	TMax *= TDelta;
+
+	float Dist = 0.0;
+	float VoxelCm = min(Size.x / float(OccupancyDim.x), min(Size.y / float(OccupancyDim.y), Size.z / float(OccupancyDim.z)));
+	int MaxSteps = min(512, int(MaxDist / max(VoxelCm, 1.0)) + 4);
+
+	[loop]
+	for (int I = 0; I < MaxSteps; I++)
+	{
+		if (any(Cell < 0) || any(Cell >= OccupancyDim))
+		{
+			HitDist = Dist;
+			return false;
+		}
+		if (I > 0 && Occupied(Cell) > 0)
+		{
+			HitDist = Dist;
+			return true;
+		}
+		if (TMax.x < TMax.y)
+		{
+			if (TMax.x < TMax.z)
+			{
+				Dist = TMax.x;
+				TMax.x += TDelta.x;
+				Cell.x += Step.x;
+			}
+			else
+			{
+				Dist = TMax.z;
+				TMax.z += TDelta.z;
+				Cell.z += Step.z;
+			}
+		}
+		else
+		{
+			if (TMax.y < TMax.z)
+			{
+				Dist = TMax.y;
+				TMax.y += TDelta.y;
+				Cell.y += Step.y;
+			}
+			else
+			{
+				Dist = TMax.z;
+				TMax.z += TDelta.z;
+				Cell.z += Step.z;
+			}
+		}
+		if (Dist > MaxDist)
+		{
+			HitDist = MaxDist;
+			return false;
+		}
+	}
+	HitDist = Dist;
+	return false;
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	int3 Voxel = int3(DispatchThreadId);
+	float3 Local = (float3(Voxel) + 0.5) / float3(VolumeDim);
+	float3 WorldPos = VolumeWorldMin + Local * VolumeWorldSize;
+	float3 Scale = float3(OccupancyDim) / max(VolumeWorldSize, 1.0);
+	int3 OccCell = int3(Local * float3(OccupancyDim));
+
+	int SolidHits = 0;
+	int ShellHits = 0;
+	float MinDist = ShellCm;
+	const int3 Cardinal[6] = {
+		int3(1, 0, 0), int3(-1, 0, 0),
+		int3(0, 1, 0), int3(0, -1, 0),
+		int3(0, 0, 1), int3(0, 0, -1)
+	};
+	int ShellVoxels = max(1, int(ShellCm * max(Scale.x, max(Scale.y, Scale.z))));
+	int SolidVoxels = 1;
+
+	[unroll]
+	for (int C = 0; C < 6; C++)
+	{
+		[loop]
+		for (int S = 1; S <= ShellVoxels; S++)
+		{
+			if (Occupied(OccCell + Cardinal[C] * S) > 0)
+			{
+				ShellHits++;
+				if (S <= SolidVoxels)
+				{
+					SolidHits++;
+				}
+				MinDist = min(MinDist, float(S) / max(Scale.x, 0.01));
+				break;
+			}
+		}
+	}
+	if (SolidHits >= 4)
+	{
+		OutIrradiance[Voxel] = 0;
+		OutVisibility[Voxel] = 0;
+		return;
+	}
+	if (bSurfaceOnly > 0 && ShellHits == 0)
+	{
+		OutIrradiance[Voxel] = 0;
+		OutVisibility[Voxel] = 0;
+		return;
+	}
+
+	int Count = clamp(int(SampleCount), 8, 64);
+	float OcclusionSum = 0;
+	float3 IrradianceSum = 0;
+	float3 DominantDir = float3(0, 0, 1);
+	float DominantWeight = 0;
+
+	[loop]
+	for (int K = 0; K < Count; K++)
+	{
+		float3 Dir = FibonacciSphere(K, Count);
+		float HitDist;
+		bool Hit = DDAHit(WorldPos + Dir * 2.0, Dir, RayLength, HitDist);
+		if (Hit)
+		{
+			float T = saturate(HitDist / max(RayLength, 1.0));
+			OcclusionSum += 1.0 - T;
+			IrradianceSum += SkyColor * (0.12 * T);
+		}
+		else if (bIncludeSky > 0 && Dir.z > 0.45)
+		{
+			IrradianceSum += SkyColor;
+		}
+	}
+
+	float Inv = 1.0 / float(Count);
+	float AO = 1.0 - OcclusionSum * Inv;
+	float Proximity = saturate(MinDist / max(ShellCm * 0.5, 1.0));
+	AO *= lerp(0.15, 1.0, Proximity);
+	AO = pow(saturate(AO), max(AOContrast, 0.5));
+	IrradianceSum *= Inv;
+
+	[loop]
+	for (uint L = 0; L < LightCount; L++)
+	{
+		float Type = LightDirType[L].w;
+		float3 LightDir;
+		float Atten = 1.0;
+		float3 LightPos = LightPosRadius[L].xyz;
+		if (Type < 1.5)
+		{
+			LightDir = LightDirType[L].xyz;
+		}
+		else
+		{
+			float3 ToLight = LightPos - WorldPos;
+			float Dist = length(ToLight);
+			LightDir = ToLight / max(Dist, 1e-4);
+			float X = saturate(1.0 - Dist * LightPosRadius[L].w);
+			Atten = X * X;
+			if (Type > 2.5)
+			{
+				float CosSpot = saturate(dot(LightDir, -LightDirType[L].xyz));
+				float Outer = LightColorSpot[L].w;
+				Atten *= pow(saturate((CosSpot - Outer) / max(1e-3, 1.0 - Outer)), 2.0);
+			}
+		}
+		if (Atten <= 1e-5)
+		{
+			continue;
+		}
+
+		int ShadowRays = (bSoftShadows > 0 && Type > 1.5 && LightColorSpot[L].w > 4.0) ? 4 : 1;
+		float Vis = 0;
+		[loop]
+		for (int R = 0; R < ShadowRays; R++)
+		{
+			float3 TargetDir = LightDir;
+			float MaxDist = Type < 1.5 ? RayLength : length(LightPos - WorldPos);
+			if (ShadowRays > 1)
+			{
+				float3 T = normalize(cross(LightDir, float3(0.004, 1, 0.007)));
+				float3 B = cross(LightDir, T);
+				float Radius = LightColorSpot[L].w;
+				uint Idx = DispatchThreadId.x + DispatchThreadId.y * 17 + DispatchThreadId.z * 31;
+				TargetDir = normalize(LightDir + T * ((Hash01(Idx, L * 8 + R) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0))
+					+ B * ((Hash01(Idx, L * 8 + R + 17) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0)));
+			}
+			float HitDist;
+			if (!DDAHit(WorldPos + TargetDir * 2.0, TargetDir, MaxDist - 2.0, HitDist))
+			{
+				Vis += 1.0;
+			}
+		}
+		Vis /= float(ShadowRays);
+		if (Vis <= 1e-4)
+		{
+			continue;
+		}
+		float3 Bounce = LightColorSpot[L].rgb * (Atten * Vis);
+		IrradianceSum += Bounce;
+		if (Atten * Vis > DominantWeight)
+		{
+			DominantWeight = Atten * Vis;
+			DominantDir = LightDir;
+		}
+	}
+
+	IrradianceSum *= lerp(0.35, 1.0, AO);
+	IrradianceSum = clamp(IrradianceSum, 0.0, 16.0);
+	OutIrradiance[Voxel] = float4(IrradianceSum, 1.0);
+	OutVisibility[Voxel] = float4(DominantDir * 0.5 + 0.5, AO);
+}
