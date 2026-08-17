@@ -2,30 +2,43 @@
 
 Radiance Response Field global illumination for **Unreal Engine 5.6** (Windows 64-bit, deferred renderer).
 
-This is a **code-only** plugin. Enabling it does not add maps, meshes, or files under your project's `Content/` folder. Demo levels are distributed as a **separate example project**.
+This is a **code-only** plugin. Enabling it does not add maps, meshes, or files under the project's `Content/` folder. Example maps, if any, are a separate download.
 
-RRF-GI evaluates a baked lighting-response volume at runtime. It does not use hardware RT cores, Lumen, neural networks, or per-pixel path tracing. Capture stores surface voxels; Store GI writes a compact blob with the level.
+RRF-GI bakes a lighting-response volume on the GPU, stores that volume on the volume actor in the level, and evaluates it at runtime against GBuffer and scene lights. It does not use hardware RT cores, Lumen, neural networks, or per-pixel path tracing.
 
 ## Install
 
 **Project plugin**
 
-1. Copy the folder that contains `RRFGI.uplugin` to `YourProject/Plugins/RRF-GI/`.
+1. Copy the folder that contains `RRFGI.uplugin` to `YourProject/Plugins/RRFGI/`.
 2. Generate project files and compile with Unreal Engine **5.6**.
 3. Enable **RRF-GI** in **Edit → Plugins** and restart if asked.
 
-**Fab / engine plugin**
+**Fab**
 
 Install from Fab, then enable **RRF-GI** in **Edit → Plugins**. No content is copied into `/Game/`.
 
-## Use
+## Workflow
 
-1. Place an **RRFGI Volume** around the space.
-2. Click **Capture Fallback Field** (GPU bake).
-3. Click **Store GI** to keep the bake in the level (compact blob, not a new Content asset).
-4. Optional: **Ambient** (HDRI / color fill), **Denoise** presets in **Project Settings → Plugins → RRF-GI**.
+1. Place an **RRFGI Volume** around the space that should receive GI. Scale it so it covers the room or building, not a small cube on the floor.
+2. Select the volume and click **Capture Fallback Field**. Use **GPU** bake (CPU bake of large volumes can freeze the editor).
+3. Wait until the viewport matches the captured look.
+4. Click **Store GI** if capture did not already store (the log should mention a dense volume packed into the level actor).
+5. **Save the level.** The bake lives on that actor inside the map. Packaged games load it from there; no recapture on startup.
 
-This plugin can replace Lumen GI for the view (`r.RRFGI.ReplaceLumen`, default on). SM5 compute only.
+Each volume has its own bake id. Two maps may both contain an actor named `RRFGIVolume`; they do not overwrite each other.
+
+Ambient, contact, bounce mix, intensity, and filter strength can be tweaked live after the bake. Changing the mesh or sunlight layout requires a new capture.
+
+## Project settings
+
+**Edit → Project Settings → Plugins → RRF-GI**
+
+- **Replace Lumen** (default on): RRF-GI owns indirect lighting for those views.
+- **Denoise** presets: Fast Bilateral, Balanced A-trous, Quality NLM, Smooth Wavelet.
+- **Visualize**: 0 lit, 1 GI only, 2 contact AO, 3 heatmap, 4 corners, 5 raw GI.
+
+If Lumen is also disabled in the project (`r.Lumen.DiffuseIndirect.Allow=0`), interiors stay dark until a volume has a stored bake.
 
 ## Console variables
 
@@ -34,18 +47,15 @@ This plugin can replace Lumen GI for the view (`r.RRFGI.ReplaceLumen`, default o
 | `r.RRFGI.Enable` | 1 | Master switch |
 | `r.RRFGI.Intensity` | 1 | Indirect scale |
 | `r.RRFGI.ReplaceLumen` | 1 | Disable Lumen GI/reflections on RRF-GI views |
-| `r.RRFGI.Denoise` | 1 | Runtime GI denoise master switch |
+| `r.RRFGI.Denoise` | 1 | Runtime GI denoise |
 | `r.RRFGI.Visualize` | 0 | 0=lit, 1=GI only, 2=AO, 3=heatmap, 4=corners, 5=raw GI |
-
-## Example project
-
-Not included in this plugin. Download the separate example zip and unzip it **outside** your game project. That sample `.uproject` enables RRF-GI; it must not be copied into another project's `Content/` folder.
 
 ## Requirements
 
 - Unreal Engine 5.6
 - Windows 64-bit
 - Deferred renderer (GBuffer)
+- Shader Model 5 compute
 
 ## License
 

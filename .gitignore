@@ -18,8 +18,9 @@ Build/
 *.xcodeproj
 *.xcworkspace
 
-# Local tools
+# Local tools / editor helpers
 .tools/
+.cursor/
 
 # OS
 Thumbs.db
