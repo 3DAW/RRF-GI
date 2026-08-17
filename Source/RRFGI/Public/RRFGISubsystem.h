@@ -18,9 +18,11 @@ public:
 	virtual void Deinitialize() override;
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override;
+	virtual bool IsTickableInEditor() const override { return true; }
 
 	void RegisterVolume(ARRFGIVolume* Volume);
 	void UnregisterVolume(ARRFGIVolume* Volume);
+	bool HasEnabledVolume() const;
 
 	const TArray<TWeakObjectPtr<ARRFGIVolume>>& GetVolumes() const { return Volumes; }
 

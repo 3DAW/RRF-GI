@@ -8,6 +8,7 @@ RWStructuredBuffer<uint> OutCount;
 RWStructuredBuffer<uint4> OutVoxels;
 int3 VolumeDim;
 uint MaxVoxels;
+uint PackStride;
 
 uint2 PackHalf4(float4 Value)
 {
@@ -25,6 +26,14 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	int3 Voxel = int3(DispatchThreadId);
+	if (PackStride > 1 && (
+		(uint(Voxel.x) % PackStride) != 0 ||
+		(uint(Voxel.y) % PackStride) != 0 ||
+		(uint(Voxel.z) % PackStride) != 0))
+	{
+		return;
+	}
+
 	float4 Irradiance = IrradianceVolume.Load(int4(Voxel, 0));
 	if (Irradiance.a < 0.5)
 	{

@@ -25,19 +25,27 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "RRF-GI")
 	TObjectPtr<URRFGIVolumeComponent> ResponseField;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
 	FRRFGIBakeSettings BakeSettings;
 
 	/** HDRI / color fill for dark walls. Change live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
 	FRRFGIAmbientSettings Ambient;
 
+	/** Crease / contact shadows on direct lighting. Change live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
+	FRRFGIContactSettings Contact;
+
+	/** 1st / 2nd / 3rd bounce mix. Change live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
+	FRRFGIBounceSettings Bounce;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0"))
 	float IntensityScale = 1.0f;
 
 	/** Runtime cleanup only. 0 = sharp voxels, 1 = smooth. Change this live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-	float FilterStrength = 0.2f;
+	float FilterStrength = 0.7f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
 	bool bEnabled = true;
@@ -48,7 +56,7 @@ public:
 
 	/** Draw colored voxels after capture so you can see irradiance / AO / corners. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview")
-	bool bShowBakePreview = true;
+	bool bShowBakePreview = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Preview")
 	ERRFGIPreviewMode PreviewMode = ERRFGIPreviewMode::AmbientOcclusion;
@@ -74,6 +82,7 @@ public:
 	virtual bool ShouldTickIfViewportsOnly() const override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void Destroyed() override;
 
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;

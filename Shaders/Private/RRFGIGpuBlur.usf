@@ -1,0 +1,79 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D InIrradiance;
+Texture3D InVisibility;
+SamplerState PointClampSampler;
+RWTexture3D<float4> OutIrradiance;
+RWTexture3D<float4> OutVisibility;
+int3 VolumeDim;
+uint bFillEmpty;
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	int3 Voxel = int3(DispatchThreadId);
+	float3 Dim = max(float3(VolumeDim), 1.0);
+	float3 CenterUVW = (float3(Voxel) + 0.5) / Dim;
+	float4 CenterIrr = InIrradiance.SampleLevel(PointClampSampler, CenterUVW, 0);
+	float4 CenterVis = InVisibility.SampleLevel(PointClampSampler, CenterUVW, 0);
+	if (CenterIrr.a < 0.5 && bFillEmpty == 0)
+	{
+		OutIrradiance[Voxel] = CenterIrr;
+		OutVisibility[Voxel] = CenterVis;
+		return;
+	}
+
+	float4 AccIrr = CenterIrr.a >= 0.5 ? CenterIrr * 1.4 : 0;
+	float AccAO = CenterIrr.a >= 0.5 ? CenterVis.a * 1.4 : 0;
+	float W = CenterIrr.a >= 0.5 ? 1.4 : 0;
+
+	[unroll]
+	for (int z = -1; z <= 1; z++)
+	{
+		[unroll]
+		for (int y = -1; y <= 1; y++)
+		{
+			[unroll]
+			for (int x = -1; x <= 1; x++)
+			{
+				if (x == 0 && y == 0 && z == 0)
+				{
+					continue;
+				}
+				int3 C = clamp(Voxel + int3(x, y, z), int3(0, 0, 0), int3(VolumeDim) - 1);
+				float3 UVW = (float3(C) + 0.5) / Dim;
+				float4 S = InIrradiance.SampleLevel(PointClampSampler, UVW, 0);
+				if (S.a < 0.5)
+				{
+					continue;
+				}
+				float DistW = (abs(x) + abs(y) + abs(z) == 1) ? 0.85 : 0.45;
+				AccIrr += S * DistW;
+				AccAO += InVisibility.SampleLevel(PointClampSampler, UVW, 0).a * DistW;
+				W += DistW;
+			}
+		}
+	}
+
+	if (W < 1e-4)
+	{
+		OutIrradiance[Voxel] = CenterIrr;
+		OutVisibility[Voxel] = CenterVis;
+		return;
+	}
+
+	float4 OutIrr = AccIrr / W;
+	OutIrr.a = CenterIrr.a >= 0.5 ? CenterIrr.a : 1.0;
+	OutIrradiance[Voxel] = float4(clamp(OutIrr.rgb, 0.0, 16.0), OutIrr.a);
+
+	float4 OutVis = CenterVis.a > 0.0 ? CenterVis : float4(0.5, 0.5, 1.0, AccAO / W);
+	OutVis.a = saturate(AccAO / W);
+	OutVisibility[Voxel] = OutVis;
+}

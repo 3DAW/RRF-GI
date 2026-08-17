@@ -20,7 +20,16 @@
 #include "Misc/ScopedSlowTask.h"
 #include "Templates/Atomic.h"
 #include "Math/Float16.h"
-#include "UObject/Package.h"
+#include "UObject/UObjectThreadContext.h"
+#include "UObject/UObjectGlobals.h"
+#include "Misc/App.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
+#include "RHIGlobals.h"
+#include "HAL/PlatformProcess.h"
+#include "Engine/Texture2D.h"
+#include "GameFramework/Volume.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRRFGIBake, Log, All);
 
@@ -28,7 +37,7 @@ namespace RRFGIBake
 {
 	int32 SampleCountForQuality(const FRRFGIBakeSettings& Settings)
 	{
-		if (Settings.MonteCarloSamples > 0)
+		if (Settings.MonteCarloSamples >= 8)
 		{
 			return FMath::Clamp(Settings.MonteCarloSamples, 8, 64);
 		}
@@ -80,13 +89,29 @@ URRFGIVolumeComponent::URRFGIVolumeComponent()
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
+namespace
+{
+	bool RRFGICanBlockOnRenderThread()
+	{
+		if (!GIsRHIInitialized || !FApp::CanEverRender() || IsRunningCommandlet())
+		{
+			return false;
+		}
+		if (IsAsyncLoading())
+		{
+			return false;
+		}
+		if (FUObjectThreadContext::Get().IsRoutingPostLoad)
+		{
+			return false;
+		}
+		return true;
+	}
+}
+
 void URRFGIVolumeComponent::OnRegister()
 {
 	Super::OnRegister();
-	if (HasSavedBake() && !bHasGpuData)
-	{
-		RestoreGpuFromSaved();
-	}
 }
 
 void URRFGIVolumeComponent::PostLoad()
@@ -94,7 +119,25 @@ void URRFGIVolumeComponent::PostLoad()
 	Super::PostLoad();
 	if (HasSavedBake())
 	{
-		Resolution = SavedResolution;
+		int32 Dim = 0;
+		int32 Count = 0;
+		int32 HeaderBytes = 0;
+		FBox Bounds;
+		if (RRFGIParseBakeBlob(SavedBakeBlob, Dim, Count, HeaderBytes, Bounds))
+		{
+			SavedResolution = FIntVector(Dim, Dim, Dim);
+			Resolution = SavedResolution;
+			if (Bounds.IsValid)
+			{
+				ApplyCapturedBounds(Bounds);
+			}
+			LoadStoredLookFromBlob();
+			ApplySettingsToOwner();
+		}
+		else
+		{
+			Resolution = SavedResolution;
+		}
 	}
 }
 
@@ -114,17 +157,51 @@ void URRFGIVolumeComponent::BeginDestroy()
 	Super::BeginDestroy();
 }
 
+bool URRFGIVolumeComponent::HasSavedBake() const
+{
+	if (SavedBakeBlob.Num() > 12)
+	{
+		return true;
+	}
+	const FString Path = GetExternalBakePath();
+	return !Path.IsEmpty() && IFileManager::Get().FileSize(*Path) > 12;
+}
+
 FBox URRFGIVolumeComponent::GetWorldBounds() const
 {
+	if (CapturedWorldBounds.IsValid && CapturedWorldBounds.GetSize().GetMax() >= 1.0f)
+	{
+		return CapturedWorldBounds;
+	}
+	if (const AVolume* VolumeOwner = Cast<AVolume>(GetOwner()))
+	{
+		const FBox Box = VolumeOwner->GetBounds().GetBox();
+		if (Box.IsValid)
+		{
+			return Box;
+		}
+	}
 	if (const AActor* Owner = GetOwner())
 	{
 		return Owner->GetComponentsBoundingBox(true);
 	}
-	if (CapturedWorldBounds.IsValid)
-	{
-		return CapturedWorldBounds;
-	}
 	return FBox(ForceInit);
+}
+
+void URRFGIVolumeComponent::ApplyCapturedBounds(const FBox& WorldBounds)
+{
+	CapturedWorldBounds = WorldBounds;
+	const FVector Extent = WorldBounds.GetExtent();
+	WorldToVolumeScale = FVector4f(
+		1.0f / FMath::Max(static_cast<float>(Extent.X * 2.0), 1.0f),
+		1.0f / FMath::Max(static_cast<float>(Extent.Y * 2.0), 1.0f),
+		1.0f / FMath::Max(static_cast<float>(Extent.Z * 2.0), 1.0f),
+		1.0f);
+	WorldToVolumeBias = FVector4f(
+		static_cast<float>(-WorldBounds.Min.X),
+		static_cast<float>(-WorldBounds.Min.Y),
+		static_cast<float>(-WorldBounds.Min.Z),
+		0.0f);
 }
 
 void URRFGIVolumeComponent::ReleaseGpuData()
@@ -161,17 +238,13 @@ namespace
 		return FLinearColor(DecodeF16(Voxel.VisR), DecodeF16(Voxel.VisG), DecodeF16(Voxel.VisB), DecodeF16(Voxel.VisA));
 	}
 
-	float PreviewHash(uint32 Index)
+	float 	PreviewHash(uint32 Index)
 	{
 		uint32 Hash = Index * 747796405u + 2891336453u;
 		Hash = (Hash ^ (Hash >> 16)) * 0x7feb352du;
 		Hash = (Hash ^ (Hash >> 15)) * 0x846ca68bu;
 		return static_cast<float>(Hash & 0xFFFFu) / 65535.0f;
 	}
-
-	constexpr uint32 RRFGIBakeMagic = 0x31464752u;
-	constexpr int32 RRFGIBakeHeaderBytes = 12;
-	constexpr int32 RRFGIBakeVoxelBytes = 20;
 }
 
 void URRFGIVolumeComponent::MarkOwnerDirty() const
@@ -179,6 +252,107 @@ void URRFGIVolumeComponent::MarkOwnerDirty() const
 	if (AActor* Owner = GetOwner())
 	{
 		Owner->MarkPackageDirty();
+	}
+}
+
+FString URRFGIVolumeComponent::GetExternalBakePath() const
+{
+	if (!StoredBakeRelativePath.IsEmpty())
+	{
+		return FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / StoredBakeRelativePath);
+	}
+	const AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return FString();
+	}
+	return FPaths::ConvertRelativePathToFull(
+		FPaths::ProjectContentDir() / TEXT("RRFGI") / (Owner->GetActorGuid().ToString(EGuidFormats::Digits) + TEXT(".rrfgi")));
+}
+
+bool URRFGIVolumeComponent::WriteExternalBakeFile()
+{
+	if (SavedBakeBlob.Num() <= 12)
+	{
+		return false;
+	}
+	if (StoredBakeRelativePath.IsEmpty())
+	{
+		const AActor* Owner = GetOwner();
+		const FString Id = Owner ? Owner->GetActorGuid().ToString(EGuidFormats::Digits) : TEXT("volume");
+		StoredBakeRelativePath = FString::Printf(TEXT("Content/RRFGI/%s.rrfgi"), *Id);
+	}
+	const FString Path = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / StoredBakeRelativePath);
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
+
+	TUniquePtr<FArchive> Ar(IFileManager::Get().CreateFileWriter(*Path, FILEWRITE_EvenIfReadOnly));
+	if (!Ar.IsValid())
+	{
+		UE_LOG(LogRRFGIBake, Error, TEXT("RRF-GI could not create bake file %s"), *Path);
+		return false;
+	}
+	Ar->Serialize(SavedBakeBlob.GetData(), SavedBakeBlob.Num());
+	const bool bOk = !Ar->IsError();
+	Ar.Reset();
+	const int64 Written = IFileManager::Get().FileSize(*Path);
+	if (!bOk || Written != SavedBakeBlob.Num())
+	{
+		UE_LOG(LogRRFGIBake, Error, TEXT("RRF-GI bake file write failed (%lld bytes, expected %d): %s"),
+			Written, SavedBakeBlob.Num(), *Path);
+		return false;
+	}
+	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI wrote bake file %s (%.2f MB)."), *Path, Written / (1024.0f * 1024.0f));
+	return true;
+}
+
+bool URRFGIVolumeComponent::ReadExternalBakeFile()
+{
+	const FString Path = GetExternalBakePath();
+	if (Path.IsEmpty() || IFileManager::Get().FileSize(*Path) <= 12)
+	{
+		return false;
+	}
+	TArray<uint8> FileBlob;
+	if (!FFileHelper::LoadFileToArray(FileBlob, *Path) || FileBlob.Num() <= 12)
+	{
+		return false;
+	}
+	int32 Dim = 0;
+	int32 Count = 0;
+	int32 HeaderBytes = 0;
+	FBox Bounds;
+	if (!RRFGIParseBakeBlob(FileBlob, Dim, Count, HeaderBytes, Bounds))
+	{
+		UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI bake file is invalid: %s"), *Path);
+		return false;
+	}
+	SavedBakeBlob = MoveTemp(FileBlob);
+	SavedResolution = FIntVector(Dim, Dim, Dim);
+	if (Bounds.IsValid)
+	{
+		ApplyCapturedBounds(Bounds);
+	}
+	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI loaded bake file %s (%d voxels, %d^3)."), *Path, Count, Dim);
+	LoadStoredLookFromBlob();
+	ApplySettingsToOwner();
+	return true;
+}
+
+bool URRFGIVolumeComponent::LoadExternalBakeIfNeeded()
+{
+	if (SavedBakeBlob.Num() > 12)
+	{
+		return true;
+	}
+	return ReadExternalBakeFile();
+}
+
+void URRFGIVolumeComponent::Serialize(FArchive& Ar)
+{
+	Super::Serialize(Ar);
+	if (Ar.IsSaving() && Ar.IsPersistent() && !Ar.IsTransacting() && SavedBakeBlob.Num() > 12)
+	{
+		WriteExternalBakeFile();
 	}
 }
 
@@ -217,7 +391,9 @@ void URRFGIVolumeComponent::CompactSavedVoxels(
 		Voxel.VisA = EncodeF16(Vis.A);
 		SavedVoxels.Add(Voxel);
 	}
+	CaptureSettingsFromOwner();
 	PackSavedBakeBlob();
+	WriteExternalBakeFile();
 }
 
 void URRFGIVolumeComponent::ScatterSavedVoxels(
@@ -241,11 +417,13 @@ void URRFGIVolumeComponent::ScatterSavedVoxels(
 
 int32 URRFGIVolumeComponent::GetSavedVoxelCount() const
 {
-	if (SavedBakeBlob.Num() >= RRFGIBakeHeaderBytes)
+	int32 Dim = 0;
+	int32 Count = 0;
+	int32 HeaderBytes = 0;
+	FBox Bounds;
+	if (RRFGIParseBakeBlob(SavedBakeBlob, Dim, Count, HeaderBytes, Bounds))
 	{
-		uint32 Count = 0;
-		FMemory::Memcpy(&Count, SavedBakeBlob.GetData() + 8, sizeof(uint32));
-		return static_cast<int32>(Count);
+		return Count;
 	}
 	return SavedVoxels.Num();
 }
@@ -254,11 +432,11 @@ void URRFGIVolumeComponent::PackSavedBakeBlob()
 {
 	const uint32 Dim = static_cast<uint32>(FMath::Max(SavedResolution.X, 0));
 	const uint32 Count = static_cast<uint32>(SavedVoxels.Num());
-	SavedBakeBlob.SetNumUninitialized(RRFGIBakeHeaderBytes + static_cast<int32>(Count) * RRFGIBakeVoxelBytes);
+	SavedBakeBlob.SetNumUninitialized(RRFGIBakeHeaderV3Bytes + static_cast<int32>(Count) * RRFGIBakeVoxelBytes);
 	uint8* Blob = SavedBakeBlob.GetData();
-	const uint32 Header[3] = { RRFGIBakeMagic, Dim, Count };
-	FMemory::Memcpy(Blob, Header, sizeof(Header));
-	uint8* Record = Blob + RRFGIBakeHeaderBytes;
+	RRFGIWriteBakeHeader(Blob, static_cast<int32>(Dim), static_cast<int32>(Count), CapturedWorldBounds,
+		bHasStoredLook ? &StoredLook : nullptr);
+	uint8* Record = Blob + RRFGIBakeHeaderV3Bytes;
 	for (const FRRFGISavedVoxel& Voxel : SavedVoxels)
 	{
 		FMemory::Memcpy(Record, &Voxel.Index, sizeof(uint32));
@@ -270,28 +448,23 @@ void URRFGIVolumeComponent::PackSavedBakeBlob()
 
 bool URRFGIVolumeComponent::UnpackSavedBakeBlob()
 {
-	if (SavedBakeBlob.Num() < RRFGIBakeHeaderBytes)
+	int32 Dim = 0;
+	int32 Count = 0;
+	int32 HeaderBytes = 0;
+	FBox Bounds;
+	if (!RRFGIParseBakeBlob(SavedBakeBlob, Dim, Count, HeaderBytes, Bounds))
 	{
 		return SavedVoxels.Num() > 0;
 	}
 
-	uint32 Header[3] = { 0, 0, 0 };
-	FMemory::Memcpy(Header, SavedBakeBlob.GetData(), sizeof(Header));
-	if (Header[0] != RRFGIBakeMagic || Header[1] < 8 || Header[2] == 0)
+	SavedResolution = FIntVector(Dim, Dim, Dim);
+	if (Bounds.IsValid)
 	{
-		return SavedVoxels.Num() > 0;
+		ApplyCapturedBounds(Bounds);
 	}
-
-	const int32 Count = static_cast<int32>(Header[2]);
-	if (SavedBakeBlob.Num() < RRFGIBakeHeaderBytes + Count * RRFGIBakeVoxelBytes)
-	{
-		UE_LOG(LogRRFGIBake, Error, TEXT("RRF-GI saved bake blob is truncated."));
-		return false;
-	}
-
-	SavedResolution = FIntVector(static_cast<int32>(Header[1]), static_cast<int32>(Header[1]), static_cast<int32>(Header[1]));
+	LoadStoredLookFromBlob();
 	SavedVoxels.SetNumUninitialized(Count);
-	const uint8* Record = SavedBakeBlob.GetData() + RRFGIBakeHeaderBytes;
+	const uint8* Record = SavedBakeBlob.GetData() + HeaderBytes;
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
 		FRRFGISavedVoxel& Voxel = SavedVoxels[Index];
@@ -311,28 +484,174 @@ bool URRFGIVolumeComponent::UnpackSavedBakeBlob()
 	return true;
 }
 
+void URRFGIVolumeComponent::CaptureSettingsFromOwner()
+{
+	ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
+	if (!Volume)
+	{
+		return;
+	}
+
+	StoredLook.Bake = Volume->BakeSettings;
+	StoredLook.Contact = Volume->Contact;
+	StoredLook.Ambient = Volume->Ambient;
+	StoredLook.Bounce = Volume->Bounce;
+	StoredLook.Ambient.HDRI = nullptr;
+	StoredLook.AmbientHDRI = Volume->Ambient.HDRI ? FSoftObjectPath(Volume->Ambient.HDRI.Get()) : FSoftObjectPath();
+	StoredLook.IntensityScale = Volume->IntensityScale;
+	StoredLook.FilterStrength = Volume->FilterStrength;
+	StoredLook.bEnabled = Volume->bEnabled;
+	StoredLook.bShowBakePreview = Volume->bShowBakePreview;
+	StoredLook.PreviewMode = Volume->PreviewMode;
+	StoredLook.PreviewPointSize = Volume->PreviewPointSize;
+	StoredLook.Preview = Volume->PreviewSettings;
+	bHasStoredLook = true;
+}
+
+void URRFGIVolumeComponent::LoadStoredLookFromBlob()
+{
+	FRRFGIStoredVolumeState FromBlob;
+	if (RRFGIReadStoredState(SavedBakeBlob, FromBlob))
+	{
+		StoredLook = FromBlob;
+		bHasStoredLook = true;
+		bAppliedStoredLook = false;
+	}
+}
+
+void URRFGIVolumeComponent::ApplySettingsToOwner()
+{
+	if (!bHasStoredLook || bAppliedStoredLook)
+	{
+		return;
+	}
+
+	ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
+	if (!Volume)
+	{
+		return;
+	}
+
+	const FString FileSize = Volume->BakeSettings.SavedFileSize;
+	Volume->BakeSettings = StoredLook.Bake;
+	Volume->BakeSettings.SavedFileSize = FileSize;
+	Volume->Contact = StoredLook.Contact;
+	Volume->Ambient = StoredLook.Ambient;
+	Volume->Bounce = StoredLook.Bounce;
+	if (StoredLook.AmbientHDRI.IsValid())
+	{
+		UObject* Loaded = StoredLook.AmbientHDRI.ResolveObject();
+		if (!Loaded)
+		{
+			Loaded = StoredLook.AmbientHDRI.TryLoad();
+		}
+		Volume->Ambient.HDRI = Cast<UTexture2D>(Loaded);
+	}
+	Volume->IntensityScale = StoredLook.IntensityScale;
+	Volume->FilterStrength = StoredLook.FilterStrength;
+	Volume->bEnabled = StoredLook.bEnabled;
+	Volume->bShowBakePreview = StoredLook.bShowBakePreview;
+	Volume->PreviewMode = StoredLook.PreviewMode;
+	Volume->PreviewPointSize = StoredLook.PreviewPointSize;
+	Volume->PreviewSettings = StoredLook.Preview;
+	SetIntensityScale(StoredLook.IntensityScale);
+	bAppliedStoredLook = true;
+	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI restored volume settings from bake file on %s."), *GetNameSafe(Volume));
+}
+
 void URRFGIVolumeComponent::RestoreGpuFromSaved()
 {
-	if (!HasSavedBake())
+	if (HasAnyFlags(RF_ClassDefaultObject) || !RRFGICanBlockOnRenderThread())
+	{
+		return;
+	}
+	LoadExternalBakeIfNeeded();
+	if (!bHasGpuData)
+	{
+		LoadStoredLookFromBlob();
+		ApplySettingsToOwner();
+	}
+	if (!HasSavedBake() || bHasGpuData)
 	{
 		return;
 	}
 
-	if (SavedVoxels.Num() == 0 && !UnpackSavedBakeBlob())
+	int32 Dim = 0;
+	int32 Count = 0;
+	int32 HeaderBytes = 0;
+	FBox BlobBounds;
+	RRFGIParseBakeBlob(SavedBakeBlob, Dim, Count, HeaderBytes, BlobBounds);
+	LoadStoredLookFromBlob();
+	ApplySettingsToOwner();
+
+	if (SavedVoxels.Num() == 0)
+	{
+		UnpackSavedBakeBlob();
+	}
+
+	FTextureRHIRef RestoredIrradiance;
+	FTextureRHIRef RestoredVisibility;
+	if (!RRFGIRestoreGpuBake(SavedBakeBlob, RestoredIrradiance, RestoredVisibility))
+	{
+		if (SavedVoxels.Num() == 0 && !UnpackSavedBakeBlob())
+		{
+			UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI: saved bake is present but could not be restored."));
+			return;
+		}
+		Resolution = SavedResolution;
+		TArray<FFloat16Color> Irradiance;
+		TArray<FFloat16Color> Visibility;
+		ScatterSavedVoxels(Irradiance, Visibility);
+		UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
+	}
+	else
+	{
+		if (Dim >= 8)
+		{
+			SavedResolution = FIntVector(Dim, Dim, Dim);
+		}
+		Resolution = SavedResolution;
+		IrradianceVolumeRHI = RestoredIrradiance;
+		VisibilityVolumeRHI = RestoredVisibility;
+	}
+
+	if (BlobBounds.IsValid)
+	{
+		ApplyCapturedBounds(BlobBounds);
+	}
+	else if (CapturedWorldBounds.IsValid)
+	{
+		ApplyCapturedBounds(CapturedWorldBounds);
+	}
+	else if (const AVolume* VolumeOwner = Cast<AVolume>(GetOwner()))
+	{
+		ApplyCapturedBounds(VolumeOwner->GetBounds().GetBox());
+	}
+
+	bHasGpuData = IrradianceVolumeRHI.IsValid();
+	if (!bHasGpuData)
 	{
 		return;
 	}
 
-	Resolution = SavedResolution;
-	TArray<FFloat16Color> Irradiance;
-	TArray<FFloat16Color> Visibility;
-	ScatterSavedVoxels(Irradiance, Visibility);
-	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
-	bHasGpuData = true;
+	BakePreview.Reset();
+	RRFGIEnqueuePreviewReadback(
+		IrradianceVolumeRHI,
+		VisibilityVolumeRHI,
+		Resolution.X,
+		PreviewIrrReadback,
+		PreviewVisReadback,
+		PreviewGridDim,
+		PreviewReadbackCount);
 
 	const ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
-	RebuildBakePreview(Volume ? Volume->PreviewSettings : FRRFGIPreviewSettings());
+	if (SavedVoxels.Num() > 0)
+	{
+		RebuildBakePreview(Volume ? Volume->PreviewSettings : FRRFGIPreviewSettings());
+	}
 	SavedVoxels.Empty();
+	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI restored saved bake %d^3 (%s)."),
+		Resolution.X, *GetNameSafe(GetOwner()));
 }
 
 void URRFGIVolumeComponent::RebuildBakePreview(const FRRFGIPreviewSettings& Preview)
@@ -581,27 +900,38 @@ bool URRFGIVolumeComponent::StoreCapturedGI(const FRRFGIPreviewSettings& Preview
 	}
 
 	TArray<uint8> Blob;
-	if (!RRFGIReadbackGpuBake(IrradianceVolumeRHI, VisibilityVolumeRHI, Resolution.X, Blob))
+	if (!RRFGIReadbackGpuBake(IrradianceVolumeRHI, VisibilityVolumeRHI, Resolution.X, GetWorldBounds(), Blob))
 	{
 		return HasSavedBake();
 	}
 
+	CaptureSettingsFromOwner();
+	RRFGIEnsureV3Blob(Blob, GetWorldBounds(), StoredLook);
 	SavedBakeBlob = MoveTemp(Blob);
 	SavedResolution = Resolution;
 	SavedVoxels.Empty();
+	if (!CapturedWorldBounds.IsValid)
+	{
+		if (const AVolume* VolumeOwner = Cast<AVolume>(GetOwner()))
+		{
+			ApplyCapturedBounds(VolumeOwner->GetBounds().GetBox());
+		}
+	}
 	MarkOwnerDirty();
+	WriteExternalBakeFile();
 	return SavedBakeBlob.Num() > 12;
 }
 
 void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview)
 {
 	const int32 RequestedDim = RRFGIRequestedBakeDim(Settings.Resolution);
-	const int32 Dim = RRFGIGpuVolumeDim(RequestedDim);
+	const int32 Dim = RRFGIGpuVolumeDimForWorld(RequestedDim, WorldBounds.GetSize().GetMax());
 	Resolution = FIntVector(Dim, Dim, Dim);
 	if (RequestedDim != Dim && GEngine)
 	{
 		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 3, 8.0f, FColor::Orange,
-			FString::Printf(TEXT("RRF-GI: resolution %d clamped to %d (GPU volume VRAM). 512 is the dense max."), RequestedDim, Dim));
+			FString::Printf(TEXT("RRF-GI: %d^3 → %d^3 (%.0f cm cells). Large volumes stay coarse so lighting interpolates, not occupancy cubes."),
+				RequestedDim, Dim, WorldBounds.GetSize().GetMax() / FMath::Max(Dim, 1)));
 	}
 
 	UWorld* World = GetWorld();
@@ -612,10 +942,11 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 	const URRFGISettings* PluginSettings = GetDefault<URRFGISettings>();
 	const int32 MaxLights = PluginSettings ? FMath::Clamp(PluginSettings->MaxDynamicLights, 1, 16) : 16;
 	const bool bReplaceLumen = PluginSettings ? PluginSettings->bReplaceLumen : true;
-	const float BounceScale = bReplaceLumen ? 0.22f : 0.04f;
+	const float BounceScale = bReplaceLumen ? 0.9f : 0.12f;
 	const int32 SampleCount = RRFGIBake::SampleCountForQuality(Settings);
-	const float RayLength = FMath::Clamp(Settings.OcclusionRayLength, 40.0f, 800.0f);
+	const float RayLength = FMath::Clamp(Settings.OcclusionRayLength, 40.0f, 4000.0f);
 	const float AOContrast = FMath::Clamp(Settings.AOContrast, 0.5f, 3.0f);
+	const float AOFalloff = FMath::Clamp(Settings.AOFalloff, 0.25f, 4.0f);
 
 	if (World)
 	{
@@ -641,6 +972,10 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		const double StartTime = FPlatformTime::Seconds();
 		FTextureRHIRef GpuIrradiance;
 		FTextureRHIRef GpuVisibility;
+		const ARRFGIVolume* OwnerVolume = Cast<ARRFGIVolume>(Owner);
+		const FVector3f BounceStrength = OwnerVolume
+			? FVector3f(OwnerVolume->Bounce.First, OwnerVolume->Bounce.Second, OwnerVolume->Bounce.Third)
+			: FVector3f(0.45f, 0.32f, 0.18f);
 		const bool bGpuOk = RRFGIRunGpuBake(
 			World,
 			GetOwner(),
@@ -650,7 +985,8 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			LightCount,
 			SkyColor,
 			GpuIrradiance,
-			GpuVisibility);
+			GpuVisibility,
+			BounceStrength);
 		const double ElapsedMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
 		if (bGpuOk && GpuIrradiance.IsValid())
 		{
@@ -660,18 +996,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 				GEngine->AddOnScreenDebugMessage(0x52464749, 8.0f, FColor::Cyan,
 					FString::Printf(TEXT("RRF-GI GPU bake %.0f ms (%d^3). Switch Bake Device to CPU to compare."), ElapsedMs, Dim));
 			}
-			CapturedWorldBounds = WorldBounds;
-			const FVector Extent = WorldBounds.GetExtent();
-			WorldToVolumeScale = FVector4f(
-				1.0f / FMath::Max(static_cast<float>(Extent.X * 2.0), 1.0f),
-				1.0f / FMath::Max(static_cast<float>(Extent.Y * 2.0), 1.0f),
-				1.0f / FMath::Max(static_cast<float>(Extent.Z * 2.0), 1.0f),
-				1.0f);
-			WorldToVolumeBias = FVector4f(
-				static_cast<float>(-WorldBounds.Min.X),
-				static_cast<float>(-WorldBounds.Min.Y),
-				static_cast<float>(-WorldBounds.Min.Z),
-				0.0f);
+			ApplyCapturedBounds(WorldBounds);
 			IrradianceVolumeRHI = GpuIrradiance;
 			VisibilityVolumeRHI = GpuVisibility;
 			BakePreview.Reset();
@@ -684,7 +1009,16 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 				PreviewGridDim,
 				PreviewReadbackCount);
 			bHasGpuData = true;
-			UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI GPU bake ready. Preview dots fill in on the next frames. Click Store GI to keep the bake."));
+			bBakedLightShadows = Settings.bBakeLightShadows;
+			if (StoreCapturedGI(Preview))
+			{
+				UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI GPU bake ready and stored (%s). Save the level to keep it after reopen."),
+					*GetNameSafe(GetOwner()));
+			}
+			else
+			{
+				UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI GPU bake is live but Store GI readback failed. Click Store GI before closing."));
+			}
 			return;
 		}
 		UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI GPU bake failed (%.0f ms). Not falling back to CPU (that freezes the editor)."), ElapsedMs);
@@ -785,7 +1119,10 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			FHitResult Hit;
 			if (RRFGIBake::TraceHit(World, WorldPos, WorldPos + Cardinal[C] * ShellRadius, TraceParams, Hit))
 			{
-				++ShellHits;
+				if (Hit.Distance <= FMath::Max(VoxelSize * 2.0f, 16.0f))
+				{
+					++ShellHits;
+				}
 				if (Hit.Distance < VoxelSize * 0.65f)
 				{
 					++SolidHits;
@@ -845,8 +1182,9 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 
 		const float InvSamples = 1.0f / static_cast<float>(SampleCount);
 		float AO = 1.0f - (OcclusionSum * InvSamples);
-		const float Proximity = FMath::Clamp(MinCardinalDist / FMath::Max(ShellRadius * 0.5f, 1.0f), 0.0f, 1.0f);
-		AO *= FMath::Lerp(0.15f, 1.0f, Proximity);
+		const float FalloffCm = FMath::Max(4.0f, ShellRadius / AOFalloff);
+		const float Proximity = FMath::Clamp(MinCardinalDist / FalloffCm, 0.0f, 1.0f);
+		AO *= FMath::Lerp(0.55f, 1.0f, Proximity);
 		AO = FMath::Pow(FMath::Clamp(AO, 0.0f, 1.0f), AOContrast);
 		IrradianceSum *= InvSamples;
 
@@ -862,7 +1200,15 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			const FRRFGIPackedLight& Light = PackedLights[LightIndex];
 			const float Type = Light.DirType.W;
 			float VisibilityToLight = 0.0f;
-			const int32 ShadowRays = (bSoftShadows && Type > 1.5f && Light.ColorSpot.W > 4.0f) ? 4 : 1;
+			int32 ShadowRays = 1;
+			if (Settings.bBakeLightShadows)
+			{
+				ShadowRays = (bSoftShadows) ? 4 : 2;
+			}
+			else if (bSoftShadows && Type > 1.5f && Light.ColorSpot.W > 4.0f)
+			{
+				ShadowRays = 4;
+			}
 
 			for (int32 RayIndex = 0; RayIndex < ShadowRays; ++RayIndex)
 			{
@@ -878,7 +1224,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 					{
 						FVector Tangent, Bitangent;
 						FVector(-L).FindBestAxisVectors(Tangent, Bitangent);
-						const float Radius = Light.ColorSpot.W;
+						const float Radius = FMath::Max(Light.ColorSpot.W, 8.0f);
 						const float Jx = (RRFGIBake::Hash01(Index, LightIndex * 8 + RayIndex) - 0.5f) * 2.0f * Radius;
 						const float Jy = (RRFGIBake::Hash01(Index, LightIndex * 8 + RayIndex + 17) - 0.5f) * 2.0f * Radius;
 						LightPos += Tangent * Jx + Bitangent * Jy;
@@ -916,7 +1262,6 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			}
 		}
 
-		IrradianceSum *= FMath::Lerp(0.35f, 1.0f, AO);
 		IrradianceSum.R = FMath::Clamp(IrradianceSum.R, 0.0f, 16.0f);
 		IrradianceSum.G = FMath::Clamp(IrradianceSum.G, 0.0f, 16.0f);
 		IrradianceSum.B = FMath::Clamp(IrradianceSum.B, 0.0f, 16.0f);
@@ -966,18 +1311,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 		}
 	}
 
-	const FVector Extent = WorldBounds.GetExtent();
-	CapturedWorldBounds = WorldBounds;
-	WorldToVolumeScale = FVector4f(
-		1.0f / FMath::Max(static_cast<float>(Extent.X * 2.0), 1.0f),
-		1.0f / FMath::Max(static_cast<float>(Extent.Y * 2.0), 1.0f),
-		1.0f / FMath::Max(static_cast<float>(Extent.Z * 2.0), 1.0f),
-		1.0f);
-	WorldToVolumeBias = FVector4f(
-		static_cast<float>(-WorldBounds.Min.X),
-		static_cast<float>(-WorldBounds.Min.Y),
-		static_cast<float>(-WorldBounds.Min.Z),
-		0.0f);
+	ApplyCapturedBounds(WorldBounds);
 
 	if (bMonteCarlo)
 	{
@@ -988,7 +1322,8 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 	RebuildBakePreview(Preview);
 	SavedVoxels.Empty();
 	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
-	bHasGpuData = true;
+	bHasGpuData = IrradianceVolumeRHI.IsValid();
+	bBakedLightShadows = Settings.bBakeLightShadows;
 	MarkOwnerDirty();
 
 	UE_LOG(LogRRFGIBake, Display,
@@ -1075,11 +1410,23 @@ void URRFGIVolumeComponent::UploadVolume_RenderThread(
 	const TArray<FFloat16Color>& Visibility,
 	FIntVector Dims)
 {
+	if (Dims.X < 8 || Irradiance.Num() != Dims.X * Dims.Y * Dims.Z)
+	{
+		return;
+	}
+
+	struct FResult
+	{
+		FTextureRHIRef IrradianceRHI;
+		FTextureRHIRef VisibilityRHI;
+	};
+	TSharedRef<FResult> Result = MakeShared<FResult>();
 	TArray<FFloat16Color> IrradianceCopy = Irradiance;
 	TArray<FFloat16Color> VisibilityCopy = Visibility;
+	FEvent* Done = FPlatformProcess::GetSynchEventFromPool(true);
 
 	ENQUEUE_RENDER_COMMAND(RRFGIUploadVolume)(
-		[this, IrradianceCopy, VisibilityCopy, Dims](FRHICommandListImmediate& RHICmdList)
+		[Result, Done, IrradianceCopy, VisibilityCopy, Dims](FRHICommandListImmediate& RHICmdList)
 		{
 			FRHITextureCreateDesc IrradianceDesc = FRHITextureCreateDesc::Create3D(
 				TEXT("RRFGI.IrradianceVolume"),
@@ -1087,8 +1434,8 @@ void URRFGIVolumeComponent::UploadVolume_RenderThread(
 				Dims.Y,
 				Dims.Z,
 				PF_FloatRGBA);
-			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource);
-			IrradianceVolumeRHI = RHICreateTexture(IrradianceDesc);
+			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
+			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
 				TEXT("RRFGI.VisibilityVolume"),
@@ -1096,14 +1443,19 @@ void URRFGIVolumeComponent::UploadVolume_RenderThread(
 				Dims.Y,
 				Dims.Z,
 				PF_FloatRGBA);
-			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource);
-			VisibilityVolumeRHI = RHICreateTexture(VisibilityDesc);
+			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
+			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
 
 			FUpdateTextureRegion3D Region(0, 0, 0, 0, 0, 0, Dims.X, Dims.Y, Dims.Z);
 			const uint32 RowPitch = Dims.X * sizeof(FFloat16Color);
 			const uint32 SlicePitch = RowPitch * Dims.Y;
-
-			RHIUpdateTexture3D(IrradianceVolumeRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(IrradianceCopy.GetData()));
-			RHIUpdateTexture3D(VisibilityVolumeRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(VisibilityCopy.GetData()));
+			RHIUpdateTexture3D(Result->IrradianceRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(IrradianceCopy.GetData()));
+			RHIUpdateTexture3D(Result->VisibilityRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(VisibilityCopy.GetData()));
+			Done->Trigger();
 		});
+
+	Done->Wait();
+	FPlatformProcess::ReturnSynchEventToPool(Done);
+	IrradianceVolumeRHI = Result->IrradianceRHI;
+	VisibilityVolumeRHI = Result->VisibilityRHI;
 }

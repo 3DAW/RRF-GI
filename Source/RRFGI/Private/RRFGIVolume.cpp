@@ -63,7 +63,8 @@ ARRFGIVolume::ARRFGIVolume()
 
 bool ARRFGIVolume::ShouldTickIfViewportsOnly() const
 {
-	return bShowBakePreview || (ResponseField && ResponseField->HasPendingPreview());
+	return bShowBakePreview
+		|| (ResponseField && (ResponseField->HasPendingPreview() || !ResponseField->HasGpuData()));
 }
 
 void ARRFGIVolume::Tick(float DeltaSeconds)
@@ -75,6 +76,10 @@ void ARRFGIVolume::Tick(float DeltaSeconds)
 		if (ResponseField)
 		{
 			ResponseField->PollPreviewReadback(PreviewSettings);
+			if (!ResponseField->HasGpuData())
+			{
+				ResponseField->RestoreGpuFromSaved();
+			}
 		}
 		if (bShowBakePreview)
 		{
@@ -142,16 +147,9 @@ void ARRFGIVolume::BeginPlay()
 	if (ResponseField)
 	{
 		ResponseField->SetIntensityScale(IntensityScale);
-		if (!ResponseField->HasGpuData())
+		if (!ResponseField->HasGpuData() && ResponseField->HasSavedBake())
 		{
-			if (ResponseField->HasSavedBake())
-			{
-				ResponseField->RestoreGpuFromSaved();
-			}
-			else
-			{
-				CaptureFallbackField();
-			}
+			ResponseField->RestoreGpuFromSaved();
 		}
 	}
 }
@@ -164,6 +162,16 @@ void ARRFGIVolume::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 
 	Super::EndPlay(EndPlayReason);
+}
+
+void ARRFGIVolume::Destroyed()
+{
+	if (URRFGISubsystem* Subsystem = URRFGISubsystem::Get(GetWorld()))
+	{
+		Subsystem->UnregisterVolume(this);
+	}
+
+	Super::Destroyed();
 }
 
 void ARRFGIVolume::CaptureFallbackField()
@@ -181,6 +189,11 @@ void ARRFGIVolume::CaptureFallbackField()
 	}
 
 	ResponseField->SetIntensityScale(IntensityScale);
+	Modify();
+	if (ResponseField)
+	{
+		ResponseField->Modify();
+	}
 	ResponseField->CaptureFallbackField(Box, BakeSettings, PreviewSettings);
 
 	const FIntVector Dims = ResponseField->GetResolution();
@@ -188,7 +201,7 @@ void ARRFGIVolume::CaptureFallbackField()
 	if (GEngine)
 	{
 		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Green,
-			FString::Printf(TEXT("RRF-GI captured %dx%dx%d surface voxels. Output Log shows empty/solid skipped."), Dims.X, Dims.Y, Dims.Z));
+			FString::Printf(TEXT("RRF-GI captured %dx%dx%d. Save the level (or Store GI) so it survives reopen."), Dims.X, Dims.Y, Dims.Z));
 	}
 }
 

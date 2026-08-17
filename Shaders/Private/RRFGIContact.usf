@@ -16,6 +16,7 @@ float2 ViewRectMin;
 float2 InvViewSize;
 int2 TextureSize;
 float ContactRadius;
+float ContactFalloff;
 float AOContrast;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
@@ -66,7 +67,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float WorldRadius = max(ContactRadius, 0.25) * 90.0;
+	float WorldRadius = max(ContactRadius, 8.0);
 	float Noise = Hash12(WorldPos.xz * 0.031 + WorldPos.y * 0.017);
 	float Cavity = 0.0;
 	float WeightSum = 0.0;
@@ -81,7 +82,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		[unroll]
 		for (int s = 1; s <= Steps; s++)
 		{
-			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(ContactRadius));
+			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(WorldRadius / 160.0));
 			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius)), int2(0, 0), TextureSize - 1);
 			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
 			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
@@ -107,7 +108,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float3 SampleDir = VectorToSample / Distance;
 			float Horizon = saturate(dot(Normal, SampleDir) - 0.04);
 			float Soft = saturate(1.0 - Distance / WorldRadius);
-			Soft *= Soft;
+			Soft = pow(Soft, max(ContactFalloff, 0.25));
 			Cavity += Horizon * Soft;
 			WeightSum += Soft;
 		}
@@ -122,7 +123,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	ScreenAO = lerp(1.0, ScreenAO, CloseFade);
 	ScreenAO = lerp(ScreenAO, 1.0, 0.08);
 
-	float CombinedAO = saturate(saturate(Indirect.a) * ScreenAO);
-	float3 Result = max(Indirect.rgb * lerp(0.55, 1.0, ScreenAO), 0.0);
+	float CombinedAO = ScreenAO;
+	float3 Result = max(Indirect.rgb, 0.0);
 	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Result)) ? Result : 0.0, CombinedAO);
 }

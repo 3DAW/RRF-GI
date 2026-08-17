@@ -10,6 +10,11 @@ float Intensity;
 float ContactStrength;
 uint DebugMode;
 uint bHasVolume;
+float Bounce1;
+float Bounce2;
+float Bounce3;
+float PreserveDirect;
+uint CompositeMode;
 
 float3 Heatmap(float T)
 {
@@ -20,6 +25,28 @@ float3 Heatmap(float T)
 	C = lerp(C, float3(0.95, 0.85, 0.08), saturate(T * 4.0 - 2.0));
 	C = lerp(C, float3(0.95, 0.12, 0.04), saturate(T * 4.0 - 3.0));
 	return C;
+}
+
+float OverlayChannel(float Base, float Blend)
+{
+	return Base < 0.5 ? (2.0 * Base * Blend) : (1.0 - 2.0 * (1.0 - Base) * (1.0 - Blend));
+}
+
+float3 OverlayBlend(float3 Base, float3 Blend)
+{
+	return float3(OverlayChannel(Base.r, Blend.r), OverlayChannel(Base.g, Blend.g), OverlayChannel(Base.b, Blend.b));
+}
+
+float SoftLightChannel(float Base, float Blend)
+{
+	return Blend < 0.5
+		? Base - (1.0 - 2.0 * Blend) * Base * (1.0 - Base)
+		: Base + (2.0 * Blend - 1.0) * (sqrt(max(Base, 1e-4)) - Base);
+}
+
+float3 SoftLightBlend(float3 Base, float3 Blend)
+{
+	return float3(SoftLightChannel(Base.r, Blend.r), SoftLightChannel(Base.g, Blend.g), SoftLightChannel(Base.b, Blend.b));
 }
 
 void MainPS(
@@ -73,6 +100,41 @@ void MainPS(
 
 	float Contact = lerp(1.0, AO, saturate(ContactStrength));
 	float3 Direct = SceneColor * Contact;
-	float3 Bounce = clamp(Indirect, 0.0, 8.0) * BaseColor * lerp(0.55, 1.0, AO);
-	OutColor = float4(Direct + Bounce, 1.0);
+	float DirectLum = dot(max(SceneColor, 0.0), float3(0.2126, 0.7152, 0.0722));
+	float SunMask = saturate(DirectLum * lerp(0.35, 2.4, saturate(PreserveDirect)));
+	float Shadow = saturate(1.0 - SunMask);
+	float Mid = Shadow * Shadow;
+	float Deep = Mid * Shadow;
+	float BounceWeight = saturate(Bounce1) * Shadow
+		+ saturate(Bounce2) * Mid
+		+ saturate(Bounce3) * Deep;
+	float3 Albedo = BaseColor;
+	float3 GiColor = clamp(Indirect, 0.0, 4.0) * Albedo * BounceWeight;
+	float3 Result = Direct;
+
+	if (CompositeMode == 1)
+	{
+		float3 Lift = saturate(Indirect * Albedo * BounceWeight);
+		float3 Layer = saturate(0.5 + Lift * 0.5);
+		float Mix = saturate(length(Lift) * 2.0);
+		Result = lerp(Direct, OverlayBlend(saturate(Direct), Layer), Mix);
+	}
+	else if (CompositeMode == 2)
+	{
+		float3 Lift = saturate(Indirect * Albedo * BounceWeight);
+		float3 Layer = saturate(0.5 + Lift * 0.5);
+		float Mix = saturate(length(Lift) * 2.0);
+		Result = lerp(Direct, SoftLightBlend(saturate(Direct), Layer), Mix);
+	}
+	else if (CompositeMode == 3)
+	{
+		float3 Lift = 1.0 + GiColor;
+		Result = Direct * Lift;
+	}
+	else
+	{
+		Result = Direct + GiColor;
+	}
+
+	OutColor = float4(all(isfinite(Result)) ? Result : Direct, 1.0);
 }

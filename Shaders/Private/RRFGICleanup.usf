@@ -61,9 +61,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		PixelWorld = max(length(ReconstructWorldPosition(uint2(Pixel + int2(1, 0)), NeighborZ) - WorldPos), 0.15);
 	}
 
-	float RadiusPx = clamp(1.15 * max(VoxelCm, 4.0) / PixelWorld, 1.0, 16.0);
+	float RadiusPx = clamp(1.1 * max(VoxelCm, 4.0) / PixelWorld, 1.0, 10.0);
 	float ViewDist = length(WorldPos - CameraWorldPos);
-	RadiusPx *= lerp(1.35, 1.0, saturate(ViewDist / 220.0));
+	RadiusPx *= lerp(1.45, 1.0, saturate(ViewDist / 320.0));
+	float FlatSurfaceBoost = saturate((abs(Normal.z) - 0.18) / 0.55);
+	RadiusPx *= lerp(1.0, 1.85, FlatSurfaceBoost * saturate(FilterStrength));
+	RadiusPx *= lerp(1.0, 1.35, saturate(FilterStrength));
 	int Stride = max(int(round(RadiusPx / 2.0)), 1);
 
 	float4 Acc = Center * 0.001;
@@ -93,11 +96,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			SampleN = normalize(SampleN);
 			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
 			float Spatial = exp(-0.35 * float(x * x + y * y));
-			float Wn = pow(saturate(dot(Normal, SampleN)), 8.0);
+			float Wn = pow(saturate(dot(Normal, SampleN)), lerp(8.0, 5.0, FlatSurfaceBoost));
 			float Wz = exp(-length(SamplePos - WorldPos) / max(VoxelCm * 1.5, 8.0));
 			float SampleLum = dot(SampleGI.rgb, float3(0.2126, 0.7152, 0.0722));
-			float Wc = exp(-abs(SampleLum - CenterLum) * 0.9);
-			float W = Spatial * Wn * Wz * Wc;
+			float Wc = exp(-abs(SampleLum - CenterLum) * lerp(2.4, 1.6, FlatSurfaceBoost));
+			float Wa = exp(-abs(SampleGI.a - Center.a) * 6.0);
+			float W = Spatial * Wn * Wz * Wc * Wa;
 			Acc += SampleGI * W;
 			WSum += W;
 		}

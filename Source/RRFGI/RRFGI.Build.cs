@@ -34,7 +34,8 @@ public class RRFGI : ModuleRules
 			"RHI",
 			"Engine",
 			"DeveloperSettings",
-			"MeshDescription"
+			"MeshDescription",
+			"Landscape"
 		});
 
 		if (Target.bBuildEditor)

@@ -57,38 +57,92 @@ float3 BasisDirection(int Index)
 	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
 }
 
-float4 SampleVolumeSmooth(float3 UVW)
+void AccumulateVoxel(int3 C, float3 Dim, float3 WorldPos, float3 Normal, float InsideEps, float W, inout float4 Acc, inout float WSum)
+{
+	if (W < 1e-5)
+	{
+		return;
+	}
+	C = clamp(C, int3(0, 0, 0), int3(Dim) - 1);
+	float3 Texel = (float3(C) + 0.5) / Dim;
+	float3 VoxelWorld = VolumeWorldMin + Texel * VolumeWorldSize;
+	if (dot(VoxelWorld - WorldPos, Normal) < InsideEps)
+	{
+		return;
+	}
+	float4 Irr = IrradianceVolume.SampleLevel(PointClampSampler, Texel, 0);
+	float Valid = saturate(Irr.a);
+	if (Valid < 0.02)
+	{
+		return;
+	}
+	float AO = saturate(VisibilityVolume.SampleLevel(PointClampSampler, Texel, 0).a);
+	W *= Valid;
+	Acc += float4(Irr.rgb, AO) * W;
+	WSum += W;
+}
+
+float4 SampleVolumeSmooth(float3 UVW, float3 WorldPos, float3 Normal)
 {
 	float3 Dim = max(VolumeDimensions, 1.0);
-	float3 Voxel = saturate(UVW) * (Dim - 1.0);
-	float4 Acc = 0;
-	float WSum = 0;
+	float3 VoxelCm = VolumeWorldSize / Dim;
+	float VoxelSize = max(max(VoxelCm.x, VoxelCm.y), VoxelCm.z);
+	float InsideEps = -0.15 * max(VoxelSize, 1.0);
+	float3 BiasUVW = saturate(UVW + Normal * (0.35 / Dim));
+	float4 LinIrr = IrradianceVolume.SampleLevel(LinearClampSampler, BiasUVW, 0);
+	float LinAO = saturate(VisibilityVolume.SampleLevel(LinearClampSampler, BiasUVW, 0).a);
+	float4 Acc = float4(LinIrr.rgb, LinAO) * max(LinIrr.a, 0.0);
+	float WSum = max(LinIrr.a, 0.0);
+	float ViewDist = length(CameraWorldPos - WorldPos);
+
+	float3 Coord = saturate(UVW) * Dim - 0.5;
+	int3 Base = int3(floor(Coord));
+	float3 Frac = saturate(frac(Coord));
 	[unroll]
-	for (int z = -1; z <= 1; z++)
+	for (int z = 0; z <= 1; z++)
 	{
 		[unroll]
-		for (int y = -1; y <= 1; y++)
+		for (int y = 0; y <= 1; y++)
 		{
 			[unroll]
-			for (int x = -1; x <= 1; x++)
+			for (int x = 0; x <= 1; x++)
 			{
-				int3 C = clamp(int3(round(Voxel)) + int3(x, y, z), int3(0, 0, 0), int3(Dim) - 1);
-				float3 Delta = float3(C) - Voxel;
-				float W = exp(-dot(Delta, Delta) * 0.85);
-				float3 Texel = (float3(C) + 0.5) / Dim;
-				float4 Irr = IrradianceVolume.SampleLevel(PointClampSampler, Texel, 0);
-				float Valid = saturate(Irr.a);
-				W *= Valid;
-				if (W < 1e-4)
-				{
-					continue;
-				}
-				float AO = saturate(VisibilityVolume.SampleLevel(PointClampSampler, Texel, 0).a);
-				Acc += float4(Irr.rgb, AO) * W;
-				WSum += W;
+				float Wx = (x == 0) ? (1.0 - Frac.x) : Frac.x;
+				float Wy = (y == 0) ? (1.0 - Frac.y) : Frac.y;
+				float Wz = (z == 0) ? (1.0 - Frac.z) : Frac.z;
+				AccumulateVoxel(Base + int3(x, y, z), Dim, WorldPos, Normal, InsideEps, Wx * Wy * Wz * 0.55, Acc, WSum);
 			}
 		}
 	}
+
+	float NearBoost = 1.0 - saturate((ViewDist - 80.0) / 400.0);
+	float FilterCm = max(VoxelSize * lerp(1.8, 3.6, saturate(FilterStrength)), lerp(12.0, 28.0, saturate(FilterStrength)));
+	int Step = clamp(int(round(FilterCm / max(VoxelSize, 1.0))), 1, 3);
+	{
+		float3 Center = saturate(UVW) * (Dim - 1.0);
+		float Sigma2 = max(FilterCm * FilterCm * 0.7, 1.0);
+		[unroll]
+		for (int z = -1; z <= 1; z++)
+		{
+			[unroll]
+			for (int y = -1; y <= 1; y++)
+			{
+				[unroll]
+				for (int x = -1; x <= 1; x++)
+				{
+					if (x == 0 && y == 0 && z == 0)
+					{
+						continue;
+					}
+					int3 C = int3(round(Center + float3(x, y, z) * float(Step)));
+					float3 DeltaCm = (float3(C) - Center) * VoxelCm;
+					float W = exp(-dot(DeltaCm, DeltaCm) / Sigma2) * lerp(0.25, 0.45, NearBoost);
+					AccumulateVoxel(C, Dim, WorldPos, Normal, InsideEps, W, Acc, WSum);
+				}
+			}
+		}
+	}
+
 	return WSum > 1e-4 ? Acc / WSum : float4(0, 0, 0, 0);
 }
 
@@ -176,14 +230,14 @@ float LightAttenuation(float3 WorldPos, uint Index, out float3 L)
 float4 SampleVolumeAtSurface(float3 WorldPos, float3 OffsetDir)
 {
 	float3 VoxelCm = VolumeWorldSize / max(VolumeDimensions, 1.0);
-	float Bias = max(max(VoxelCm.x, max(VoxelCm.y, VoxelCm.z)) * 0.55, 2.0);
+	float Bias = max(max(VoxelCm.x, max(VoxelCm.y, VoxelCm.z)) * 0.95, 2.0);
 	float3 SamplePos = WorldPos + OffsetDir * Bias;
 	float3 UVW = (SamplePos - VolumeWorldMin) / VolumeWorldSize;
 	if (any(UVW < 0.0) || any(UVW > 1.0))
 	{
 		UVW = saturate(UVW);
 	}
-	float4 VolumeSample = SampleVolumeSmooth(UVW);
+	float4 VolumeSample = SampleVolumeSmooth(UVW, WorldPos, OffsetDir);
 	if (dot(VolumeSample.rgb, VolumeSample.rgb) > 1e-8 || VolumeSample.a > 1e-4)
 	{
 		return VolumeSample;
@@ -303,7 +357,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		Ambient *= AmbientIntensity;
 		float IndirectLum = dot(Indirect, float3(0.2126, 0.7152, 0.0722));
 		float Fill = lerp(1.0, saturate(1.0 - IndirectLum * 3.0), AmbientShadowFill);
-		Fill *= lerp(0.45, 1.0, AO);
+		Fill *= lerp(0.88, 1.0, AO);
 		Indirect += Ambient * Fill;
 		Indirect = clamp(Indirect, 0.0, 16.0);
 	}

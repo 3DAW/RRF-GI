@@ -101,11 +101,23 @@ FRRFGIViewExtension::FRRFGIViewExtension(const FAutoRegister& AutoRegister)
 
 bool FRRFGIViewExtension::IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const
 {
-	return RRFGI::CVarEnable.GetValueOnAnyThread() != 0;
+	if (RRFGI::CVarEnable.GetValueOnAnyThread() == 0)
+	{
+		return false;
+	}
+
+	const URRFGISubsystem* Subsystem = URRFGISubsystem::Get(Context.GetWorld());
+	return Subsystem && Subsystem->HasEnabledVolume();
 }
 
 void FRRFGIViewExtension::ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSceneView* InView) const
 {
+	const UWorld* World = InViewFamily.Scene ? InViewFamily.Scene->GetWorld() : nullptr;
+	const URRFGISubsystem* Subsystem = URRFGISubsystem::Get(World);
+	if (!Subsystem || !Subsystem->HasEnabledVolume())
+	{
+		return;
+	}
 	const URRFGISettings* Settings = GetDefault<URRFGISettings>();
 	const bool bReplace =
 		(Settings ? Settings->bReplaceLumen : true) &&
@@ -146,9 +158,10 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 
 	const URRFGISettings* Settings = GetDefault<URRFGISettings>();
 	Intensity = Settings ? Settings->Intensity * RRFGI::CVarIntensity.GetValueOnGameThread() : 1.0f;
-	ContactRadius = Settings ? Settings->ContactRadius : 1.0f;
+	ContactRadius = Settings ? FMath::Clamp(Settings->ContactRadius, 0.25f, 8.0f) * 90.0f : 90.0f;
+	ContactFalloff = 2.0f;
 	AOContrast = Settings ? Settings->AOContrast : 1.5f;
-	ContactStrength = Settings ? Settings->ContactStrength : 0.9f;
+	ContactStrength = Settings ? Settings->ContactStrength * 0.45f : 0.45f;
 	bDenoise = (Settings ? Settings->bDenoise : true) && RRFGI::CVarDenoise.GetValueOnGameThread() != 0;
 	DenoiseIterations = Settings ? FMath::Clamp(Settings->DenoiseIterations, 1, 6) : 4;
 	DenoiseMethod = 0;
@@ -217,7 +230,12 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	bHasVolume = false;
 	VolumeIrradiance.SafeRelease();
 	VolumeVisibility.SafeRelease();
-	FilterStrength = 0.2f;
+	FilterStrength = 0.7f;
+	Bounce1 = 0.45f;
+	Bounce2 = 0.32f;
+	Bounce3 = 0.18f;
+	PreserveDirect = 0.82f;
+	CompositeMode = 0;
 	bAmbientEnable = false;
 	bHasAmbientHDRI = 0;
 	AmbientHDRI.SafeRelease();
@@ -265,11 +283,25 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 					static_cast<float>(FMath::Max(Dims.Y, 1)),
 					static_cast<float>(FMath::Max(Dims.Z, 1)));
 				FilterStrength = FMath::Clamp(Volume->FilterStrength, 0.0f, 1.0f);
+				Bounce1 = FMath::Clamp(Volume->Bounce.First, 0.0f, 2.0f);
+				Bounce2 = FMath::Clamp(Volume->Bounce.Second, 0.0f, 2.0f);
+				Bounce3 = FMath::Clamp(Volume->Bounce.Third, 0.0f, 2.0f);
+				PreserveDirect = FMath::Clamp(Volume->Bounce.PreserveDirect, 0.0f, 1.0f);
+				CompositeMode = static_cast<uint32>(Volume->Bounce.Blend);
 				if (DebugMode == 0)
 				{
 					Intensity *= Volume->IntensityScale;
 				}
 			}
+		}
+
+		if (AmbientVolume)
+		{
+			bContactCorrection = AmbientVolume->Contact.bEnable && (Settings ? Settings->bContactCorrection : true);
+			ContactStrength = FMath::Clamp(AmbientVolume->Contact.Strength, 0.0f, 1.0f);
+			ContactRadius = FMath::Clamp(AmbientVolume->Contact.RadiusCm, 8.0f, 250.0f);
+			ContactFalloff = FMath::Clamp(AmbientVolume->Contact.Falloff, 0.25f, 4.0f);
+			AOContrast = FMath::Clamp(AmbientVolume->Contact.Contrast, 0.5f, 3.0f);
 		}
 
 		if (AmbientVolume && AmbientVolume->Ambient.bEnable)
@@ -421,7 +453,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	const FSceneView& View,
 	const FPostProcessingInputs& Inputs)
 {
-	if (!View.bIsViewInfo || RRFGI::CVarEnable.GetValueOnRenderThread() == 0)
+	if (!View.bIsViewInfo || RRFGI::CVarEnable.GetValueOnRenderThread() == 0 || !bHasVolume)
 	{
 		return;
 	}
@@ -608,6 +640,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->TextureSize = Extent;
 		Parameters->ContactRadius = ContactRadius;
+		Parameters->ContactFalloff = ContactFalloff;
 		Parameters->AOContrast = AOContrast;
 
 		TShaderMapRef<FRRFGIContactCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
@@ -755,6 +788,11 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->Intensity = DebugMode != 0 ? 1.0f : Intensity;
 		Parameters->ContactStrength = ContactStrength;
+		Parameters->Bounce1 = Bounce1;
+		Parameters->Bounce2 = Bounce2;
+		Parameters->Bounce3 = Bounce3;
+		Parameters->PreserveDirect = PreserveDirect;
+		Parameters->CompositeMode = CompositeMode;
 		Parameters->DebugMode = static_cast<uint32>(FMath::Clamp(DebugMode, 0, 5));
 		Parameters->bHasVolume = bHasVolume ? 1u : 0u;
 		Parameters->RenderTargets[0] = FRenderTargetBinding(SceneColor, ERenderTargetLoadAction::ENoAction);

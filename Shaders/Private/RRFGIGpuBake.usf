@@ -18,9 +18,11 @@ uint SampleCount;
 uint bSurfaceOnly;
 uint bIncludeSky;
 uint bSoftShadows;
+uint bBakeLightShadows;
 float RayLength;
 float ShellCm;
 float AOContrast;
+float AOFalloff;
 
 int OccupancyIndex(int3 C)
 {
@@ -70,7 +72,7 @@ bool DDAHit(float3 Origin, float3 Dir, float MaxDist, out float HitDist)
 
 	float Dist = 0.0;
 	float VoxelCm = min(Size.x / float(OccupancyDim.x), min(Size.y / float(OccupancyDim.y), Size.z / float(OccupancyDim.z)));
-	int MaxSteps = min(512, int(MaxDist / max(VoxelCm, 1.0)) + 4);
+	int MaxSteps = min(768, int(MaxDist / max(VoxelCm, 1.0)) + 4);
 
 	[loop]
 	for (int I = 0; I < MaxSteps; I++)
@@ -149,16 +151,24 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	};
 	int ShellVoxels = max(1, int(ShellCm * max(Scale.x, max(Scale.y, Scale.z))));
 	int SolidVoxels = 1;
+	float IncludeCm = max(ShellCm, 8.0);
+	int IncludeVoxels = (bSurfaceOnly > 0)
+		? max(2, int(IncludeCm * max(Scale.x, max(Scale.y, Scale.z)) + 0.5))
+		: ShellVoxels;
+	int SearchVoxels = max(ShellVoxels, IncludeVoxels);
 
 	[unroll]
 	for (int C = 0; C < 6; C++)
 	{
 		[loop]
-		for (int S = 1; S <= ShellVoxels; S++)
+		for (int S = 1; S <= SearchVoxels; S++)
 		{
 			if (Occupied(OccCell + Cardinal[C] * S) > 0)
 			{
-				ShellHits++;
+				if (S <= IncludeVoxels)
+				{
+					ShellHits++;
+				}
 				if (S <= SolidVoxels)
 				{
 					SolidHits++;
@@ -197,18 +207,18 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			float T = saturate(HitDist / max(RayLength, 1.0));
 			OcclusionSum += 1.0 - T;
-			IrradianceSum += SkyColor * (0.12 * T);
 		}
-		else if (bIncludeSky > 0 && Dir.z > 0.45)
+		else if (bIncludeSky > 0 && Dir.z > 0.25)
 		{
-			IrradianceSum += SkyColor;
+			IrradianceSum += SkyColor * saturate(Dir.z);
 		}
 	}
 
 	float Inv = 1.0 / float(Count);
 	float AO = 1.0 - OcclusionSum * Inv;
-	float Proximity = saturate(MinDist / max(ShellCm * 0.5, 1.0));
-	AO *= lerp(0.15, 1.0, Proximity);
+	float FalloffCm = max(4.0, ShellCm / max(AOFalloff, 0.25));
+	float Proximity = saturate(MinDist / FalloffCm);
+	AO *= lerp(0.55, 1.0, Proximity);
 	AO = pow(saturate(AO), max(AOContrast, 0.5));
 	IrradianceSum *= Inv;
 
@@ -242,18 +252,26 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			continue;
 		}
 
-		int ShadowRays = (bSoftShadows > 0 && Type > 1.5 && LightColorSpot[L].w > 4.0) ? 4 : 1;
+		int ShadowRays = 1;
+		if (bBakeLightShadows > 0)
+		{
+			ShadowRays = (bSoftShadows > 0) ? 4 : 2;
+		}
+		else if (bSoftShadows > 0 && Type > 1.5 && LightColorSpot[L].w > 4.0)
+		{
+			ShadowRays = 4;
+		}
 		float Vis = 0;
 		[loop]
 		for (int R = 0; R < ShadowRays; R++)
 		{
 			float3 TargetDir = LightDir;
-			float MaxDist = Type < 1.5 ? RayLength : length(LightPos - WorldPos);
+			float MaxDist = Type < 1.5 ? max(RayLength, length(VolumeWorldSize)) : length(LightPos - WorldPos);
 			if (ShadowRays > 1)
 			{
 				float3 T = normalize(cross(LightDir, float3(0.004, 1, 0.007)));
 				float3 B = cross(LightDir, T);
-				float Radius = LightColorSpot[L].w;
+				float Radius = max(LightColorSpot[L].w, 8.0);
 				uint Idx = DispatchThreadId.x + DispatchThreadId.y * 17 + DispatchThreadId.z * 31;
 				TargetDir = normalize(LightDir + T * ((Hash01(Idx, L * 8 + R) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0))
 					+ B * ((Hash01(Idx, L * 8 + R + 17) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0)));
@@ -278,7 +296,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	IrradianceSum *= lerp(0.35, 1.0, AO);
 	IrradianceSum = clamp(IrradianceSum, 0.0, 16.0);
 	OutIrradiance[Voxel] = float4(IrradianceSum, 1.0);
 	OutVisibility[Voxel] = float4(DominantDir * 0.5 + 0.5, AO);

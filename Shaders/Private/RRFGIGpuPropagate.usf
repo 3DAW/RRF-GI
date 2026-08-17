@@ -1,0 +1,83 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> Occupancy;
+Texture3D InIrradiance;
+SamplerState PointClampSampler;
+RWTexture3D<float4> OutIrradiance;
+int3 VolumeDim;
+int3 OccupancyDim;
+float Bleed;
+
+int OccupancyIndex(int3 C)
+{
+	C = clamp(C, int3(0, 0, 0), OccupancyDim - 1);
+	return C.x + C.y * OccupancyDim.x + C.z * OccupancyDim.x * OccupancyDim.y;
+}
+
+uint Occupied(int3 C)
+{
+	if (any(C < 0) || any(C >= OccupancyDim))
+	{
+		return 1;
+	}
+	return Occupancy[OccupancyIndex(C)];
+}
+
+int3 VolumeToOcc(int3 Voxel)
+{
+	float3 UVW = (float3(Voxel) + 0.5) / max(float3(VolumeDim), 1.0);
+	return int3(clamp(UVW * float3(OccupancyDim), 0, float3(OccupancyDim) - 1));
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	int3 Voxel = int3(DispatchThreadId);
+	float3 UVW = (float3(Voxel) + 0.5) / float3(VolumeDim);
+	float4 Self = InIrradiance.SampleLevel(PointClampSampler, UVW, 0);
+	int3 OccCell = VolumeToOcc(Voxel);
+
+	if (Occupied(OccCell) > 0 && Self.a < 0.35)
+	{
+		OutIrradiance[Voxel] = 0;
+		return;
+	}
+
+	const int3 Face[6] = {
+		int3(1, 0, 0), int3(-1, 0, 0),
+		int3(0, 1, 0), int3(0, -1, 0),
+		int3(0, 0, 1), int3(0, 0, -1)
+	};
+
+	float4 Acc = Self * 2.2;
+	float W = 2.2;
+	[unroll]
+	for (int F = 0; F < 6; F++)
+	{
+		int3 N = Voxel + Face[F];
+		if (any(N < 0) || any(N >= VolumeDim))
+		{
+			continue;
+		}
+		if (Occupied(VolumeToOcc(N)) > 0)
+		{
+			continue;
+		}
+		float3 NUVW = (float3(N) + 0.5) / float3(VolumeDim);
+		float4 S = InIrradiance.SampleLevel(PointClampSampler, NUVW, 0);
+		Acc += S;
+		W += 1.0;
+	}
+
+	float4 Out = Acc / max(W, 1e-4);
+	Out.rgb = clamp(Out.rgb * lerp(1.0, 1.08, saturate(Bleed)), 0.0, 16.0);
+	Out.a = max(Self.a, Out.a > 1e-4 ? lerp(Self.a, 1.0, 0.35) : Self.a);
+	OutIrradiance[Voxel] = Out;
+}

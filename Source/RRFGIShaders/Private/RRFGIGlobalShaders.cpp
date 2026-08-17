@@ -13,3 +13,7 @@ IMPLEMENT_GLOBAL_SHADER(FRRFGIVoxelizeCS, "/Plugin/RRFGI/Private/RRFGIVoxelize.u
 IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuBakeCS, "/Plugin/RRFGI/Private/RRFGIGpuBake.usf", "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuPreviewCS, "/Plugin/RRFGI/Private/RRFGIGpuPreview.usf", "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuPackCS, "/Plugin/RRFGI/Private/RRFGIGpuPack.usf", "MainCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuScatterCS, "/Plugin/RRFGI/Private/RRFGIGpuScatter.usf", "MainCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuBounceCS, "/Plugin/RRFGI/Private/RRFGIGpuBounce.usf", "MainCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuPropagateCS, "/Plugin/RRFGI/Private/RRFGIGpuPropagate.usf", "MainCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FRRFGIGpuBlurCS, "/Plugin/RRFGI/Private/RRFGIGpuBlur.usf", "MainCS", SF_Compute);

@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/Texture2D.h"
+#include "UObject/SoftObjectPath.h"
 #include "RRFGITypes.generated.h"
 
 /** Number of lighting-response basis directions stored per cell. */
@@ -130,6 +131,26 @@ inline int32 RRFGIGpuVolumeDim(int32 Resolution)
 	return FMath::Clamp(Resolution, 8, RRFGI_MAX_GPU_VOLUME_DIM);
 }
 
+/** Large worlds keep ~20–25 cm cells so GI interpolates instead of painting occupancy cubes. */
+inline int32 RRFGIGpuVolumeDimForWorld(int32 Resolution, float VolumeMaxCm)
+{
+	const int32 Requested = RRFGIGpuVolumeDim(Resolution);
+	int32 Cap = RRFGI_MAX_GPU_VOLUME_DIM;
+	if (VolumeMaxCm > 3200.0f)
+	{
+		Cap = 160;
+	}
+	else if (VolumeMaxCm > 2000.0f)
+	{
+		Cap = 192;
+	}
+	else if (VolumeMaxCm > 1200.0f)
+	{
+		Cap = 256;
+	}
+	return FMath::Min(Requested, Cap);
+}
+
 UENUM(BlueprintType)
 enum class ERRFGIPreviewMode : uint8
 {
@@ -213,6 +234,67 @@ struct RRFGI_API FRRFGIAmbientSettings
 };
 
 USTRUCT(BlueprintType)
+struct RRFGI_API FRRFGIContactSettings
+{
+	GENERATED_BODY()
+
+	/** Screen-space contact AO in creases (fridge/stove bases, cabinet corners). Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact")
+	bool bEnable = true;
+
+	/** How hard contact darkens direct lighting. 0 = off. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Strength", ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
+	float Strength = 0.45f;
+
+	/** How far contact shadows reach, in centimeters. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Radius (cm)", ClampMin = "8.0", ClampMax = "250.0", UIMin = "8.0", UIMax = "250.0"))
+	float RadiusCm = 90.0f;
+
+	/** How fast the shadow fades with distance. 0.5 = long and soft, 2 = tight. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Falloff", ClampMin = "0.25", ClampMax = "4.0", UIMin = "0.25", UIMax = "4.0"))
+	float Falloff = 2.0f;
+
+	/** Contrast of the crease. Higher = darker, tighter contact. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Contrast", ClampMin = "0.5", ClampMax = "3.0", UIMin = "0.5", UIMax = "3.0"))
+	float Contrast = 1.5f;
+};
+
+UENUM(BlueprintType)
+enum class ERRFGICompositeMode : uint8
+{
+	Albedo UMETA(DisplayName = "Albedo (keep texture color)"),
+	Overlay UMETA(DisplayName = "Overlay (slightly brighter, keeps texture color)"),
+	SoftLight UMETA(DisplayName = "Soft Light"),
+	Multiply UMETA(DisplayName = "Multiply")
+};
+
+USTRUCT(BlueprintType)
+struct RRFGI_API FRRFGIBounceSettings
+{
+	GENERATED_BODY()
+
+	/** How GI is mixed with the scene. Overlay / Soft Light keep material color. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "Blend"))
+	ERRFGICompositeMode Blend = ERRFGICompositeMode::Albedo;
+
+	/** First bounce (sun → floor/walls). Live — no recapture. Lower this if the sun patch blows out. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "1st Bounce", ClampMin = "0.0", ClampMax = "2.0", UIMin = "0.0", UIMax = "2.0"))
+	float First = 0.45f;
+
+	/** Second bounce (lit surfaces → nearby walls). Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "2nd Bounce", ClampMin = "0.0", ClampMax = "2.0", UIMin = "0.0", UIMax = "2.0"))
+	float Second = 0.32f;
+
+	/** Third bounce (fill remaining dark walls). Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "3rd Bounce", ClampMin = "0.0", ClampMax = "2.0", UIMin = "0.0", UIMax = "2.0"))
+	float Third = 0.18f;
+
+	/** Keep direct sunlight. 1 = GI only fills shadows, sun stays visible. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "Preserve Direct", ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
+	float PreserveDirect = 0.82f;
+};
+
+USTRUCT(BlueprintType)
 struct RRFGI_API FRRFGIBakeSettings
 {
 	GENERATED_BODY()
@@ -221,7 +303,7 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(VisibleAnywhere, Category = "RRF-GI|Bake", meta = (DisplayName = "Saved File Size"))
 	FString SavedFileSize = TEXT("Not stored");
 
-	/** Voxel grid size along each axis. 256 is sharp; 512 is the GPU VRAM max. 1024–2048 clamp to 512. */
+	/** Voxel grid size along each axis. Large levels cap automatically (~20 cm cells) so GI stays smooth and files stay small. 512 is only for small interiors. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "8", ClampMax = "2048"))
 	int32 Resolution = 64;
 
@@ -232,12 +314,12 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	ERRFGIBakeDevice BakeDevice = ERRFGIBakeDevice::GPU;
 
-	/** 0 = use Quality preset. Otherwise overrides ray count (8-64). */
+	/** 0 = use Quality preset. Values below 8 are ignored. 8-64 overrides ray count. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "0", ClampMax = "64"))
 	int32 MonteCarloSamples = 0;
 
-	/** Hemisphere / occlusion ray length in centimeters. Longer = softer, wider contact. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "40.0", ClampMax = "800.0"))
+	/** Hemisphere / occlusion ray length in centimeters. Bounce distance is chosen from the volume size automatically. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "40.0", ClampMax = "4000.0"))
 	float OcclusionRayLength = 220.0f;
 
 	/** Darkens corners and creases. 1 = linear, 1.5-2 = stronger contact. */
@@ -251,13 +333,21 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	bool bSoftAreaShadows = true;
 
+	/** Trace extra shadow rays toward lights when capturing, so bounced lighting darkens in shadow. Does not replace Unreal shadow maps. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
+	bool bBakeLightShadows = true;
+
 	/** Skip empty air and solids. Only voxels near geometry are traced. Faster, less leak. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	bool bSurfaceVoxelsOnly = true;
 
-	/** How far from geometry a voxel is still baked, in centimeters. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "16.0", ClampMax = "200.0", EditCondition = "bSurfaceVoxelsOnly"))
-	float SurfaceShellCm = 72.0f;
+	/** How far from geometry a voxel is still baked, in centimeters. Thicker = softer walls, thinner = sharper (can hole at 256+). Recapture to apply. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (DisplayName = "Surface Shell (cm)", ClampMin = "8.0", ClampMax = "200.0", UIMin = "8.0", UIMax = "200.0", EditCondition = "bSurfaceVoxelsOnly"))
+	float SurfaceShellCm = 24.0f;
+
+	/** How fast baked AO fades away from the surface. 0.5 = long, 2 = tight. Recapture to apply. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (DisplayName = "AO Falloff", ClampMin = "0.25", ClampMax = "4.0", UIMin = "0.25", UIMax = "4.0"))
+	float AOFalloff = 1.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "4", ClampMax = "16"))
 	int32 BasisCount = RRFGI_BASIS_COUNT;
@@ -267,6 +357,49 @@ struct RRFGI_API FRRFGIBakeSettings
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	bool bIncludeEmissive = true;
+};
+
+/** Full look snapshot stored with a bake so reload matches capture. */
+USTRUCT()
+struct RRFGI_API FRRFGIStoredVolumeState
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FRRFGIBakeSettings Bake;
+
+	UPROPERTY()
+	FRRFGIContactSettings Contact;
+
+	UPROPERTY()
+	FRRFGIAmbientSettings Ambient;
+
+	UPROPERTY()
+	FRRFGIBounceSettings Bounce;
+
+	UPROPERTY()
+	float IntensityScale = 1.0f;
+
+	UPROPERTY()
+	float FilterStrength = 0.7f;
+
+	UPROPERTY()
+	bool bEnabled = true;
+
+	UPROPERTY()
+	bool bShowBakePreview = false;
+
+	UPROPERTY()
+	ERRFGIPreviewMode PreviewMode = ERRFGIPreviewMode::AmbientOcclusion;
+
+	UPROPERTY()
+	float PreviewPointSize = 1.0f;
+
+	UPROPERTY()
+	FRRFGIPreviewSettings Preview;
+
+	UPROPERTY()
+	FSoftObjectPath AmbientHDRI;
 };
 
 USTRUCT()

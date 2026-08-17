@@ -20,10 +20,15 @@
 #include "RHIGPUReadback.h"
 #include "Math/Float16.h"
 #include "UObject/UObjectIterator.h"
+#include "Templates/Function.h"
+#include "LandscapeComponent.h"
+#include "LandscapeHeightfieldCollisionComponent.h"
+#include "LandscapeDataAccess.h"
 #include "HAL/PlatformAtomics.h"
 #include "Misc/ScopedSlowTask.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "RHIStaticStates.h"
 #if WITH_EDITORONLY_DATA
 #include "MeshDescription.h"
 #endif
@@ -34,7 +39,7 @@ namespace
 {
 	int32 GpuSampleCount(const FRRFGIBakeSettings& Settings)
 	{
-		if (Settings.MonteCarloSamples > 0)
+		if (Settings.MonteCarloSamples >= 8)
 		{
 			return FMath::Clamp(Settings.MonteCarloSamples, 8, 64);
 		}
@@ -44,6 +49,61 @@ namespace
 		case ERRFGIBakeQuality::Quality: return 32;
 		case ERRFGIBakeQuality::Ultra: return 48;
 		default: return 16;
+		}
+	}
+
+	void AddVolumeFilterPasses(
+		FRDGBuilder& GraphBuilder,
+		FRDGTextureRef IrradianceRDG,
+		FRDGTextureRef VisibilityRDG,
+		int32 Dim,
+		int32 DilatePasses,
+		int32 BlurPasses)
+	{
+		const FRDGTextureDesc VolDesc = FRDGTextureDesc::Create3D(
+			FIntVector(Dim, Dim, Dim),
+			PF_FloatRGBA,
+			FClearValueBinding::Black,
+			TexCreate_ShaderResource | TexCreate_UAV);
+		FRDGTextureRef TempIrr = GraphBuilder.CreateTexture(VolDesc, TEXT("RRFGI.FilterIrr"));
+		FRDGTextureRef TempVis = GraphBuilder.CreateTexture(VolDesc, TEXT("RRFGI.FilterVis"));
+		const FIntVector GroupCount(
+			FMath::DivideAndRoundUp(Dim, 4),
+			FMath::DivideAndRoundUp(Dim, 4),
+			FMath::DivideAndRoundUp(Dim, 4));
+		TShaderMapRef<FRRFGIGpuBlurCS> BlurShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		if (!BlurShader.IsValid())
+		{
+			return;
+		}
+
+		auto Run = [&](uint32 bFillEmpty)
+		{
+			AddCopyTexturePass(GraphBuilder, IrradianceRDG, TempIrr);
+			AddCopyTexturePass(GraphBuilder, VisibilityRDG, TempVis);
+			FRRFGIGpuBlurCS::FParameters* BlurParams = GraphBuilder.AllocParameters<FRRFGIGpuBlurCS::FParameters>();
+			BlurParams->InIrradiance = TempIrr;
+			BlurParams->InVisibility = TempVis;
+			BlurParams->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+			BlurParams->OutIrradiance = GraphBuilder.CreateUAV(IrradianceRDG);
+			BlurParams->OutVisibility = GraphBuilder.CreateUAV(VisibilityRDG);
+			BlurParams->VolumeDim = FIntVector(Dim, Dim, Dim);
+			BlurParams->bFillEmpty = bFillEmpty;
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				bFillEmpty ? RDG_EVENT_NAME("RRFGI.GpuDilate") : RDG_EVENT_NAME("RRFGI.GpuBlur"),
+				BlurShader,
+				BlurParams,
+				GroupCount);
+		};
+
+		for (int32 i = 0; i < DilatePasses; ++i)
+		{
+			Run(1u);
+		}
+		for (int32 i = 0; i < BlurPasses; ++i)
+		{
+			Run(0u);
 		}
 	}
 
@@ -178,6 +238,158 @@ namespace
 		}
 #endif
 	}
+
+	int32 LandscapeStep(float VoxelCm, float QuadCm, int32 Quads)
+	{
+		return FMath::Clamp(FMath::RoundToInt(VoxelCm / FMath::Max(QuadCm, 1.0f)), 1, FMath::Max(Quads, 1));
+	}
+
+	void AppendHeightGrid(
+		TArray<FVector4f>& Vertices,
+		const TFunctionRef<FVector(int32, int32)>& GetWorldVertex,
+		int32 Quads,
+		int32 Step,
+		const FBox& WorldBounds,
+		int32 MaxVertices,
+		int32& OutTriangleCount)
+	{
+		for (int32 Y = 0; Y < Quads && Vertices.Num() + 6 <= MaxVertices; Y += Step)
+		{
+			const int32 Y1 = FMath::Min(Y + Step, Quads);
+			for (int32 X = 0; X < Quads && Vertices.Num() + 6 <= MaxVertices; X += Step)
+			{
+				const int32 X1 = FMath::Min(X + Step, Quads);
+				const int32 Before = Vertices.Num();
+				const FVector A = GetWorldVertex(X, Y);
+				const FVector B = GetWorldVertex(X1, Y);
+				const FVector C = GetWorldVertex(X, Y1);
+				const FVector D = GetWorldVertex(X1, Y1);
+				AppendTriangle(Vertices, A, B, D, WorldBounds, MaxVertices);
+				AppendTriangle(Vertices, A, D, C, WorldBounds, MaxVertices);
+				OutTriangleCount += (Vertices.Num() - Before) / 3;
+			}
+		}
+	}
+
+	void AppendLandscapeCollision(
+		TArray<FVector4f>& Vertices,
+		UWorld* World,
+		const FBox& WorldBounds,
+		float VoxelCm,
+		int32 MaxVertices,
+		int32& OutTriangleCount)
+	{
+		for (TObjectIterator<ULandscapeHeightfieldCollisionComponent> It; It; ++It)
+		{
+			ULandscapeHeightfieldCollisionComponent* Collision = *It;
+			if (!Collision || !Collision->IsRegistered() || Collision->GetWorld() != World)
+			{
+				continue;
+			}
+			if (!Collision->Bounds.GetBox().Intersect(WorldBounds))
+			{
+				continue;
+			}
+
+			const int32 Quads = Collision->CollisionSizeQuads;
+			if (Quads < 1)
+			{
+				continue;
+			}
+
+			const FTransform WorldTM = Collision->GetComponentTransform();
+			const float CollisionScale = FMath::Max(Collision->CollisionScale, KINDA_SMALL_NUMBER);
+			const FVector V00 = WorldTM.TransformPosition(FVector(0.0, 0.0, 0.0));
+			const FVector V10 = WorldTM.TransformPosition(FVector(CollisionScale, 0.0, 0.0));
+			const float QuadCm = FMath::Max(static_cast<float>((V10 - V00).Size()), 1.0f);
+			const int32 Step = LandscapeStep(VoxelCm, QuadCm, Quads);
+
+			AppendHeightGrid(Vertices,
+				[&WorldTM, Collision, CollisionScale](int32 X, int32 Y)
+				{
+					const TOptional<float> Height = Collision->GetHeight(
+						static_cast<float>(X),
+						static_cast<float>(Y),
+						EHeightfieldSource::Complex);
+					const float LocalZ = Height.IsSet() ? Height.GetValue() * LANDSCAPE_ZSCALE : 0.0f;
+					return WorldTM.TransformPosition(FVector(
+						static_cast<double>(X) * CollisionScale,
+						static_cast<double>(Y) * CollisionScale,
+						static_cast<double>(LocalZ)));
+				},
+				Quads, Step, WorldBounds, MaxVertices, OutTriangleCount);
+		}
+	}
+
+	void AppendLandscape(
+		TArray<FVector4f>& Vertices,
+		UWorld* World,
+		const FBox& WorldBounds,
+		int32 OccupancyDim,
+		int32 MaxVertices)
+	{
+		if (!World || OccupancyDim < 2)
+		{
+			return;
+		}
+
+		const FVector Extent = WorldBounds.GetSize();
+		const float VoxelCm = FMath::Min3(
+			static_cast<float>(Extent.X),
+			static_cast<float>(Extent.Y),
+			static_cast<float>(Extent.Z)) / static_cast<float>(OccupancyDim);
+
+		int32 LandscapeTris = 0;
+#if WITH_EDITOR
+		for (TObjectIterator<ULandscapeComponent> It; It; ++It)
+		{
+			ULandscapeComponent* Component = *It;
+			if (!Component || !Component->IsRegistered() || Component->GetWorld() != World || !Component->IsVisible())
+			{
+				continue;
+			}
+			if (!Component->Bounds.GetBox().Intersect(WorldBounds))
+			{
+				continue;
+			}
+			if (!Component->GetHeightmap(false))
+			{
+				continue;
+			}
+
+			const int32 Quads = Component->ComponentSizeQuads;
+			if (Quads < 1)
+			{
+				continue;
+			}
+
+			FLandscapeComponentDataInterface Data(Component, 0, false);
+			if (!Data.GetRawHeightData())
+			{
+				continue;
+			}
+
+			const FVector V00 = Data.GetWorldVertex(0, 0);
+			const FVector V10 = Data.GetWorldVertex(FMath::Min(1, Quads), 0);
+			const float QuadCm = FMath::Max(static_cast<float>((V10 - V00).Size()), 1.0f);
+			const int32 Step = LandscapeStep(VoxelCm, QuadCm, Quads);
+
+			AppendHeightGrid(Vertices,
+				[&Data](int32 X, int32 Y)
+				{
+					return Data.GetWorldVertex(X, Y);
+				},
+				Quads, Step, WorldBounds, MaxVertices, LandscapeTris);
+		}
+#endif
+
+		if (LandscapeTris == 0)
+		{
+			AppendLandscapeCollision(Vertices, World, WorldBounds, VoxelCm, MaxVertices, LandscapeTris);
+		}
+
+		UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI GPU bake: landscape contributed %d triangles."), LandscapeTris);
+	}
 }
 
 bool RRFGIRunGpuBake(
@@ -189,7 +401,8 @@ bool RRFGIRunGpuBake(
 	int32 LightCount,
 	const FLinearColor& SkyColor,
 	FTextureRHIRef& OutIrradianceRHI,
-	FTextureRHIRef& OutVisibilityRHI)
+	FTextureRHIRef& OutVisibilityRHI,
+	const FVector3f& BounceStrength)
 {
 	if (!World || !Lights)
 	{
@@ -197,13 +410,14 @@ bool RRFGIRunGpuBake(
 	}
 
 	const int32 RequestedDim = RRFGIRequestedBakeDim(Settings.Resolution);
-	const int32 Dim = RRFGIGpuVolumeDim(RequestedDim);
+	const float VolumeMaxCm = static_cast<float>(WorldBounds.GetSize().GetMax());
+	const int32 Dim = RRFGIGpuVolumeDimForWorld(RequestedDim, VolumeMaxCm);
 	const int32 OccDim = FMath::Clamp(Dim <= 128 ? Dim * 2 : Dim, Dim, RRFGI_MAX_GPU_VOLUME_DIM);
 	if (RequestedDim != Dim)
 	{
 		UE_LOG(LogRRFGIGpuBake, Warning,
-			TEXT("RRF-GI bake resolution %d clamped to %d (dense GPU volume VRAM limit). 1024–2048 need a sparse field."),
-			RequestedDim, Dim);
+			TEXT("RRF-GI bake resolution %d using %d^3 (%.0f cm cells). Large volumes stay coarse so lighting interpolates instead of painting occupancy cubes."),
+			RequestedDim, Dim, VolumeMaxCm / FMath::Max(Dim, 1));
 	}
 	const int32 SampleCount = GpuSampleCount(Settings);
 	const int32 MaxVertices = 2000000 * 3;
@@ -239,13 +453,15 @@ bool RRFGIRunGpuBake(
 		}
 	}
 
+	AppendLandscape(Vertices, World, WorldBounds, OccDim, MaxVertices);
+
 	const uint32 TriangleCount = static_cast<uint32>(Vertices.Num() / 3);
 	UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI GPU bake: %u triangles, occupancy %d^3, GI %d^3, %d rays."),
 		TriangleCount, OccDim, Dim, SampleCount);
 
 	if (TriangleCount == 0)
 	{
-		UE_LOG(LogRRFGIGpuBake, Warning, TEXT("RRF-GI GPU bake: no static mesh triangles in the volume."));
+		UE_LOG(LogRRFGIGpuBake, Warning, TEXT("RRF-GI GPU bake: no static mesh or landscape triangles in the volume."));
 		return false;
 	}
 
@@ -271,7 +487,7 @@ bool RRFGIRunGpuBake(
 	const FVector3f Sky(SkyColor.R, SkyColor.G, SkyColor.B);
 
 	ENQUEUE_RENDER_COMMAND(RRFGIGpuBake)(
-		[Result, Done, VerticesCopy = MoveTemp(VerticesCopy), Packed, PackedCount, VolumeMin, VolumeSize, Sky, Dim, OccDim, SampleCount, Settings, TriangleCount]
+		[Result, Done, VerticesCopy = MoveTemp(VerticesCopy), Packed, PackedCount, VolumeMin, VolumeSize, Sky, Dim, OccDim, SampleCount, Settings, TriangleCount, BounceStrength]
 		(FRHICommandListImmediate& RHICmdList) mutable
 		{
 			FRDGBuilder GraphBuilder(RHICmdList);
@@ -343,9 +559,11 @@ bool RRFGIRunGpuBake(
 				Parameters->bSurfaceOnly = Settings.bSurfaceVoxelsOnly ? 1u : 0u;
 				Parameters->bIncludeSky = Settings.bIncludeSky ? 1u : 0u;
 				Parameters->bSoftShadows = Settings.bSoftAreaShadows ? 1u : 0u;
-				Parameters->RayLength = FMath::Clamp(Settings.OcclusionRayLength, 40.0f, 800.0f);
-				Parameters->ShellCm = FMath::Clamp(Settings.SurfaceShellCm, 16.0f, 200.0f);
+				Parameters->bBakeLightShadows = Settings.bBakeLightShadows ? 1u : 0u;
+				Parameters->RayLength = FMath::Clamp(Settings.OcclusionRayLength, 40.0f, 4000.0f);
+				Parameters->ShellCm = FMath::Clamp(Settings.SurfaceShellCm, 8.0f, 200.0f);
 				Parameters->AOContrast = FMath::Clamp(Settings.AOContrast, 0.5f, 3.0f);
+				Parameters->AOFalloff = FMath::Clamp(Settings.AOFalloff, 0.25f, 4.0f);
 
 				TShaderMapRef<FRRFGIGpuBakeCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 				FIntVector GroupCount(
@@ -358,6 +576,96 @@ bool RRFGIRunGpuBake(
 					ComputeShader,
 					Parameters,
 					GroupCount);
+			}
+
+			{
+				const FRDGTextureDesc VolDesc = FRDGTextureDesc::Create3D(
+					FIntVector(Dim, Dim, Dim),
+					PF_FloatRGBA,
+					FClearValueBinding::Black,
+					TexCreate_ShaderResource | TexCreate_UAV);
+				FRDGTextureRef DirectRDG = GraphBuilder.CreateTexture(VolDesc, TEXT("RRFGI.Direct"));
+				FRDGTextureRef AccRDG = GraphBuilder.CreateTexture(VolDesc, TEXT("RRFGI.BounceAcc"));
+				FRDGTextureRef PropRDG = GraphBuilder.CreateTexture(VolDesc, TEXT("RRFGI.Propagate"));
+				AddCopyTexturePass(GraphBuilder, IrradianceRDG, DirectRDG);
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(AccRDG), FLinearColor::Black);
+
+				const FVector3f VolumeSizeSafe(
+					FMath::Max(VolumeSize.X, 1.0f),
+					FMath::Max(VolumeSize.Y, 1.0f),
+					FMath::Max(VolumeSize.Z, 1.0f));
+				const float VolumeMaxCm = FMath::Max3(VolumeSizeSafe.X, VolumeSizeSafe.Y, VolumeSizeSafe.Z);
+				const float BounceRayCm = FMath::Clamp(
+					FMath::Max(Settings.OcclusionRayLength, VolumeMaxCm * 0.72f),
+					200.0f, 8000.0f);
+				const int32 BounceSamples = FMath::Clamp(SampleCount, 8, 16);
+				TShaderMapRef<FRRFGIGpuBounceCS> BounceShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+				TShaderMapRef<FRRFGIGpuPropagateCS> PropagateShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+				FIntVector GroupCount(
+					FMath::DivideAndRoundUp(Dim, 4),
+					FMath::DivideAndRoundUp(Dim, 4),
+					FMath::DivideAndRoundUp(Dim, 4));
+
+				if (BounceShader.IsValid())
+				{
+					for (int32 BounceIter = 0; BounceIter < 3; ++BounceIter)
+					{
+						FRRFGIGpuBounceCS::FParameters* BounceParams = GraphBuilder.AllocParameters<FRRFGIGpuBounceCS::FParameters>();
+						BounceParams->Occupancy = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OccupancyBuffer));
+						BounceParams->DirectIrradiance = DirectRDG;
+						BounceParams->AccIrradiance = AccRDG;
+						BounceParams->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+						BounceParams->OutIrradiance = GraphBuilder.CreateUAV(IrradianceRDG);
+						BounceParams->VolumeWorldMin = VolumeMin;
+						BounceParams->VolumeWorldSize = VolumeSizeSafe;
+						BounceParams->SkyColor = Sky;
+						BounceParams->BounceAlbedo = FVector3f(0.62f, 0.58f, 0.50f);
+						BounceParams->VolumeDim = FIntVector(Dim, Dim, Dim);
+						BounceParams->OccupancyDim = FIntVector(OccDim, OccDim, OccDim);
+						BounceParams->SampleCount = static_cast<uint32>(BounceSamples);
+						BounceParams->BounceRayLength = BounceRayCm;
+						BounceParams->ShellCm = FMath::Clamp(Settings.SurfaceShellCm, 8.0f, 200.0f);
+						const float Strength = BounceIter == 0 ? BounceStrength.X : (BounceIter == 1 ? BounceStrength.Y : BounceStrength.Z);
+						BounceParams->BounceScale = FMath::Clamp(Strength, 0.0f, 2.0f);
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("RRFGI.GpuBounce"),
+							BounceShader,
+							BounceParams,
+							GroupCount);
+						AddCopyTexturePass(GraphBuilder, IrradianceRDG, AccRDG);
+					}
+					UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI 3-bounce gather: %.0f cm rays, %d samples."), BounceRayCm, BounceSamples);
+				}
+				else
+				{
+					UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI bounce shader is missing. Using direct bake only."));
+					AddCopyTexturePass(GraphBuilder, DirectRDG, IrradianceRDG);
+				}
+
+				if (PropagateShader.IsValid())
+				{
+					for (int32 PropIter = 0; PropIter < 10; ++PropIter)
+					{
+						AddCopyTexturePass(GraphBuilder, IrradianceRDG, PropRDG);
+						FRRFGIGpuPropagateCS::FParameters* PropParams = GraphBuilder.AllocParameters<FRRFGIGpuPropagateCS::FParameters>();
+						PropParams->Occupancy = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OccupancyBuffer));
+						PropParams->InIrradiance = PropRDG;
+						PropParams->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+						PropParams->OutIrradiance = GraphBuilder.CreateUAV(IrradianceRDG);
+						PropParams->VolumeDim = FIntVector(Dim, Dim, Dim);
+						PropParams->OccupancyDim = FIntVector(OccDim, OccDim, OccDim);
+						PropParams->Bleed = 0.08f;
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("RRFGI.GpuPropagate"),
+							PropagateShader,
+							PropParams,
+							GroupCount);
+					}
+				}
+
+				AddVolumeFilterPasses(GraphBuilder, IrradianceRDG, VisibilityRDG, Dim, 2, 1);
 			}
 
 			GraphBuilder.Execute();
@@ -451,10 +759,6 @@ void RRFGIEnqueuePreviewReadback(
 
 namespace
 {
-	constexpr uint32 RRFGIBakeMagic = 0x31464752u;
-	constexpr int32 RRFGIBakeHeaderBytes = 12;
-	constexpr int32 RRFGIBakeVoxelBytes = 20;
-
 	struct FGpuPacked4
 	{
 		uint32 X;
@@ -491,6 +795,7 @@ bool RRFGIReadbackGpuBake(
 	FTextureRHIRef IrradianceRHI,
 	FTextureRHIRef VisibilityRHI,
 	int32 Dim,
+	const FBox& WorldBounds,
 	TArray<uint8>& OutBlob)
 {
 	OutBlob.Reset();
@@ -499,7 +804,8 @@ bool RRFGIReadbackGpuBake(
 		return false;
 	}
 
-	const int32 MaxVoxels = FMath::Clamp(Dim * Dim * 16, 65536, 4 * 1024 * 1024);
+	const int32 MaxVoxels = FMath::Clamp(Dim * Dim * 48, 65536, 2 * 1024 * 1024);
+	const uint32 PackStride = Dim >= 256 ? 2u : 1u;
 	struct FCompactKeep
 	{
 		TRefCountPtr<FRDGPooledBuffer> Buffer;
@@ -518,7 +824,7 @@ bool RRFGIReadbackGpuBake(
 	TSharedRef<FCompactKeep> Keep = MakeShared<FCompactKeep>();
 	TSharedPtr<FRHIGPUBufferReadback> CountReadback = MakeShared<FRHIGPUBufferReadback>(TEXT("RRFGI.StoreCount"));
 	ENQUEUE_RENDER_COMMAND(RRFGIGpuCompact)(
-		[Keep, CountReadback, IrradianceRHI, VisibilityRHI, Dim, MaxVoxels](FRHICommandListImmediate& RHICmdList)
+		[Keep, CountReadback, IrradianceRHI, VisibilityRHI, Dim, MaxVoxels, PackStride](FRHICommandListImmediate& RHICmdList)
 		{
 			FRDGBuilder GraphBuilder(RHICmdList);
 			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(IrradianceRHI, TEXT("RRFGI.StoreIrr")));
@@ -538,6 +844,7 @@ bool RRFGIReadbackGpuBake(
 			Parameters->OutVoxels = GraphBuilder.CreateUAV(CompactBuffer, PF_R32G32B32A32_UINT);
 			Parameters->VolumeDim = FIntVector(Dim, Dim, Dim);
 			Parameters->MaxVoxels = static_cast<uint32>(MaxVoxels);
+			Parameters->PackStride = PackStride;
 			TShaderMapRef<FRRFGIGpuPackCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 			if (!ComputeShader.IsValid())
 			{
@@ -625,11 +932,10 @@ bool RRFGIReadbackGpuBake(
 		});
 	FlushRenderingCommands();
 
-	OutBlob.SetNumUninitialized(RRFGIBakeHeaderBytes + VoxelCount * RRFGIBakeVoxelBytes);
+	OutBlob.SetNumUninitialized(RRFGIBakeHeaderV3Bytes + VoxelCount * RRFGIBakeVoxelBytes);
 	uint8* Blob = OutBlob.GetData();
-	const uint32 Header[3] = { RRFGIBakeMagic, static_cast<uint32>(Dim), static_cast<uint32>(VoxelCount) };
-	FMemory::Memcpy(Blob, Header, sizeof(Header));
-	uint8* Record = Blob + RRFGIBakeHeaderBytes;
+	RRFGIWriteBakeHeader(Blob, Dim, VoxelCount, WorldBounds);
+	uint8* Record = Blob + RRFGIBakeHeaderV3Bytes;
 	for (int32 Index = 0; Index < VoxelCount; ++Index)
 	{
 		const FGpuPacked4 A = VoxelCopy->Packed[Index * 2 + 0];
@@ -651,5 +957,125 @@ bool RRFGIReadbackGpuBake(
 	UE_LOG(LogRRFGIGpuBake, Display,
 		TEXT("RRF-GI stored %d surface voxels (%.2f MB blob) from a %d^3 GPU volume."),
 		VoxelCount, OutBlob.Num() / (1024.0f * 1024.0f), Dim);
-	return OutBlob.Num() > RRFGIBakeHeaderBytes;
+	return OutBlob.Num() > RRFGIBakeHeaderV3Bytes;
+}
+
+bool RRFGIRestoreGpuBake(
+	const TArray<uint8>& Blob,
+	FTextureRHIRef& OutIrradianceRHI,
+	FTextureRHIRef& OutVisibilityRHI)
+{
+	OutIrradianceRHI.SafeRelease();
+	OutVisibilityRHI.SafeRelease();
+	int32 Dim = 0;
+	int32 VoxelCount = 0;
+	int32 HeaderBytes = 0;
+	FBox Bounds;
+	if (!RRFGIParseBakeBlob(Blob, Dim, VoxelCount, HeaderBytes, Bounds))
+	{
+		UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI restore blob is missing or truncated (%d bytes)."), Blob.Num());
+		return false;
+	}
+
+	TArray<FGpuPacked4> Packed;
+	Packed.SetNumUninitialized(VoxelCount * 2);
+	const uint8* Record = Blob.GetData() + HeaderBytes;
+	for (int32 Index = 0; Index < VoxelCount; ++Index)
+	{
+		uint32 Linear = 0;
+		uint16 Fields[8];
+		FMemory::Memcpy(&Linear, Record, sizeof(uint32));
+		FMemory::Memcpy(Fields, Record + 4, sizeof(Fields));
+		FGpuPacked4& A = Packed[Index * 2 + 0];
+		FGpuPacked4& B = Packed[Index * 2 + 1];
+		A.X = Linear;
+		A.Y = static_cast<uint32>(Fields[0]) | (static_cast<uint32>(Fields[1]) << 16);
+		A.Z = static_cast<uint32>(Fields[2]) | (static_cast<uint32>(Fields[3]) << 16);
+		A.W = static_cast<uint32>(Fields[4]) | (static_cast<uint32>(Fields[5]) << 16);
+		B.X = static_cast<uint32>(Fields[6]) | (static_cast<uint32>(Fields[7]) << 16);
+		B.Y = 0;
+		B.Z = 0;
+		B.W = 0;
+		Record += RRFGIBakeVoxelBytes;
+	}
+
+	struct FResult
+	{
+		FTextureRHIRef IrradianceRHI;
+		FTextureRHIRef VisibilityRHI;
+		bool bSuccess = false;
+	};
+	TSharedRef<FResult> Result = MakeShared<FResult>();
+	FEvent* Done = FPlatformProcess::GetSynchEventFromPool(true);
+	TArray<FGpuPacked4> PackedCopy = MoveTemp(Packed);
+
+	ENQUEUE_RENDER_COMMAND(RRFGIGpuRestore)(
+		[Result, Done, PackedCopy = MoveTemp(PackedCopy), Dim, VoxelCount](FRHICommandListImmediate& RHICmdList) mutable
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			FRDGBufferRef VoxelBuffer = CreateStructuredBuffer(
+				GraphBuilder,
+				TEXT("RRFGI.RestoreVoxels"),
+				PackedCopy,
+				ERDGInitialDataFlags::None);
+
+			FRHITextureCreateDesc IrradianceDesc = FRHITextureCreateDesc::Create3D(
+				TEXT("RRFGI.IrradianceVolume"),
+				Dim, Dim, Dim,
+				PF_FloatRGBA);
+			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
+			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
+
+			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
+				TEXT("RRFGI.VisibilityVolume"),
+				Dim, Dim, Dim,
+				PF_FloatRGBA);
+			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
+			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
+
+			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, TEXT("RRFGI.RestoreIrr")));
+			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, TEXT("RRFGI.RestoreVis")));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(IrradianceRDG), FLinearColor::Black);
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(VisibilityRDG), FLinearColor::Black);
+
+			FRRFGIGpuScatterCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIGpuScatterCS::FParameters>();
+			Parameters->Voxels = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(VoxelBuffer));
+			Parameters->OutIrradiance = GraphBuilder.CreateUAV(IrradianceRDG);
+			Parameters->OutVisibility = GraphBuilder.CreateUAV(VisibilityRDG);
+			Parameters->VolumeDim = FIntVector(Dim, Dim, Dim);
+			Parameters->VoxelCount = static_cast<uint32>(VoxelCount);
+
+			TShaderMapRef<FRRFGIGpuScatterCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			if (ComputeShader.IsValid())
+			{
+				FComputeShaderUtils::AddPass(
+					GraphBuilder,
+					RDG_EVENT_NAME("RRFGI.RestoreScatter"),
+					ComputeShader,
+					Parameters,
+					FComputeShaderUtils::GetGroupCount(VoxelCount, 64));
+				AddVolumeFilterPasses(GraphBuilder, IrradianceRDG, VisibilityRDG, Dim, 2, 1);
+				Result->bSuccess = true;
+			}
+
+			GraphBuilder.Execute();
+			Done->Trigger();
+		});
+
+	Done->Wait();
+	FPlatformProcess::ReturnSynchEventToPool(Done);
+	FlushRenderingCommands();
+
+	if (!Result->bSuccess || !Result->IrradianceRHI.IsValid())
+	{
+		UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI GPU restore failed for %d^3 (%d voxels)."), Dim, VoxelCount);
+		return false;
+	}
+
+	OutIrradianceRHI = Result->IrradianceRHI;
+	OutVisibilityRHI = Result->VisibilityRHI;
+	UE_LOG(LogRRFGIGpuBake, Display,
+		TEXT("RRF-GI restored %d surface voxels into a %d^3 GPU volume."),
+		VoxelCount, Dim);
+	return true;
 }

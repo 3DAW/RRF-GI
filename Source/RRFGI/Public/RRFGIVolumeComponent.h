@@ -26,13 +26,15 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void BeginDestroy() override;
 	virtual void PostLoad() override;
+	virtual void Serialize(FArchive& Ar) override;
 
 	void CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview);
 
 	FBox GetWorldBounds() const;
 	FIntVector GetResolution() const { return Resolution; }
 	bool HasGpuData() const { return bHasGpuData; }
-	bool HasSavedBake() const { return SavedBakeBlob.Num() > 12; }
+	bool HasBakedLightShadows() const { return bBakedLightShadows; }
+	bool HasSavedBake() const;
 	int32 GetSavedVoxelCount() const;
 	int32 GetSavedBlobBytes() const { return SavedBakeBlob.Num(); }
 	float GetIntensityScale() const { return IntensityScale; }
@@ -44,6 +46,7 @@ public:
 	bool StoreCapturedGI(const FRRFGIPreviewSettings& Preview);
 	void PollPreviewReadback(const FRRFGIPreviewSettings& Preview);
 	bool HasPendingPreview() const { return PreviewIrrReadback.IsValid() || PendingPreviewCopy.IsValid(); }
+	bool LoadExternalBakeIfNeeded();
 
 	/** Render-thread texture. Valid after CaptureFallbackField or a restore from the saved bake. */
 	FTextureRHIRef IrradianceVolumeRHI;
@@ -59,7 +62,14 @@ private:
 	void ScatterSavedVoxels(TArray<FFloat16Color>& OutIrradiance, TArray<FFloat16Color>& OutVisibility) const;
 	void PackSavedBakeBlob();
 	bool UnpackSavedBakeBlob();
+	void CaptureSettingsFromOwner();
+	void LoadStoredLookFromBlob();
+	void ApplySettingsToOwner();
 	void MarkOwnerDirty() const;
+	void ApplyCapturedBounds(const FBox& WorldBounds);
+	FString GetExternalBakePath() const;
+	bool WriteExternalBakeFile();
+	bool ReadExternalBakeFile();
 
 	void BlurVolumeField(TArray<FFloat16Color>& Irradiance, TArray<FFloat16Color>& Visibility, int32 Dim);
 	void BuildBakePreviewFromDense(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, int32 Dim, const FRRFGIPreviewSettings& Preview);
@@ -71,14 +81,30 @@ private:
 	FIntVector SavedResolution = FIntVector::ZeroValue;
 
 	UPROPERTY()
+	FBox CapturedWorldBounds = FBox(ForceInit);
+
+	UPROPERTY()
+	bool bBakedLightShadows = false;
+
+	UPROPERTY()
 	TArray<uint8> SavedBakeBlob;
+
+	UPROPERTY()
+	FString StoredBakeRelativePath;
+
+	UPROPERTY()
+	FRRFGIStoredVolumeState StoredLook;
+
+	UPROPERTY()
+	bool bHasStoredLook = false;
+
+	bool bAppliedStoredLook = false;
 
 	TArray<FRRFGISavedVoxel> SavedVoxels;
 	TArray<FRRFGIBakePreviewPoint> BakePreview;
 
 	float IntensityScale = 1.0f;
 	bool bHasGpuData = false;
-	FBox CapturedWorldBounds = FBox(ForceInit);
 	TArray<FFloat16Color> PreviewGridIrradiance;
 	TArray<FFloat16Color> PreviewGridVisibility;
 	int32 PreviewGridDim = 0;

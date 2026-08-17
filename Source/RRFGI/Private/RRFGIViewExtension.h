@@ -32,9 +32,10 @@ private:
 	FVector4f LightDirType[16];
 	uint32 SceneLightCount = 0;
 	float Intensity = 1.0f;
-	float ContactRadius = 1.0f;
+	float ContactRadius = 90.0f;
+	float ContactFalloff = 2.0f;
 	float AOContrast = 1.5f;
-	float ContactStrength = 0.9f;
+	float ContactStrength = 0.45f;
 	bool bDenoise = true;
 	int32 DenoiseIterations = 4;
 	uint32 DenoiseMethod = 0;
@@ -50,7 +51,12 @@ private:
 	bool bScreenSpaceGI = false;
 	float ScreenSpaceGIStrength = 0.7f;
 	float ScreenSpaceGIDistance = 260.0f;
-	float FilterStrength = 0.2f;
+	float FilterStrength = 0.7f;
+	float Bounce1 = 0.45f;
+	float Bounce2 = 0.32f;
+	float Bounce3 = 0.18f;
+	float PreserveDirect = 0.82f;
+	uint32 CompositeMode = 0;
 	bool bReplaceLumen = true;
 	int32 DebugMode = 0;
 	bool bHasVolume = false;

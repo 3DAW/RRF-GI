@@ -45,14 +45,15 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float TemporalAlpha = 0.12f;
 
+	/** How far contact shadows reach. Overridden per volume (Contact Radius). */
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "8.0"))
 	float ContactRadius = 1.0f;
 
-	/** How hard screen-space contact darkens creases. */
+	/** How hard screen-space contact darkens creases. Overridden per volume (Contact Contrast). */
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.5", ClampMax = "3.0"))
 	float AOContrast = 1.5f;
 
-	/** How much contact AO multiplies direct lighting (0=off, 1=full). */
+	/** How much contact AO multiplies direct lighting (0=off, 1=full). Overridden per volume (Contact Strength). */
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float ContactStrength = 0.9f;
 
