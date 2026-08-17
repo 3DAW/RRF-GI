@@ -48,6 +48,7 @@ ARRFGIVolume::ARRFGIVolume()
 {
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bStartWithTickEnabled = true;
+	PrimaryActorTick.bTickEvenWhenPaused = true;
 	PrimaryActorTick.bAllowTickOnDedicatedServer = false;
 
 	GetBrushComponent()->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
@@ -98,9 +99,22 @@ void ARRFGIVolume::Tick(float DeltaSeconds)
 void ARRFGIVolume::PostActorCreated()
 {
 	Super::PostActorCreated();
+	if (ResponseField)
+	{
+		ResponseField->EnsureBakeId();
+	}
 #if WITH_EDITOR
 	EnsureDefaultBrush();
 #endif
+}
+
+void ARRFGIVolume::PostDuplicate(EDuplicateMode::Type DuplicateMode)
+{
+	Super::PostDuplicate(DuplicateMode);
+	if (ResponseField && DuplicateMode != EDuplicateMode::PIE)
+	{
+		ResponseField->AssignNewBakeId();
+	}
 }
 
 void ARRFGIVolume::PostLoad()
@@ -147,7 +161,8 @@ void ARRFGIVolume::BeginPlay()
 	if (ResponseField)
 	{
 		ResponseField->SetIntensityScale(IntensityScale);
-		if (!ResponseField->HasGpuData() && ResponseField->HasSavedBake())
+		ResponseField->RequestGpuRestore();
+		if (!ResponseField->HasGpuData())
 		{
 			ResponseField->RestoreGpuFromSaved();
 		}
@@ -229,12 +244,12 @@ void ARRFGIVolume::StoreGI()
 	FScopedSlowTask Slow(2.0f, NSLOCTEXT("RRFGI", "StoreGI", "Storing RRF-GI..."));
 	Slow.MakeDialog(true);
 	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "StoreGIReadback", "Copying surface voxels from GPU..."));
-	if (!ResponseField->StoreCapturedGI(PreviewSettings) && !ResponseField->HasSavedBake())
+	if (!ResponseField->StoreCapturedGI(PreviewSettings))
 	{
 		if (GEngine)
 		{
 			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 1, 6.0f, FColor::Red,
-				TEXT("RRF-GI: Store GI readback failed."));
+				TEXT("RRF-GI: Store GI failed. Capture again, then Store GI."));
 		}
 		return;
 	}
@@ -317,6 +332,7 @@ void ARRFGIVolume::EnsureDefaultBrush()
 void ARRFGIVolume::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
+	MarkPackageDirty();
 	const FProperty* Member = PropertyChangedEvent.MemberProperty;
 	if (ResponseField && Member && Member->GetFName() == GET_MEMBER_NAME_CHECKED(ARRFGIVolume, PreviewSettings))
 	{

@@ -3,6 +3,7 @@
 #include "RRFGISubsystem.h"
 #include "RRFGIVolume.h"
 #include "RRFGIVolumeComponent.h"
+#include "Engine/World.h"
 
 void URRFGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
@@ -15,7 +16,7 @@ void URRFGISubsystem::Deinitialize()
 	Super::Deinitialize();
 }
 
-void URRFGISubsystem::Tick(float DeltaTime)
+void URRFGISubsystem::RestorePendingVolumes()
 {
 	for (int32 Index = Volumes.Num() - 1; Index >= 0; --Index)
 	{
@@ -25,16 +26,28 @@ void URRFGISubsystem::Tick(float DeltaTime)
 			Volumes.RemoveAtSwap(Index);
 			continue;
 		}
-		if (Volume->bEnabled && Volume->ResponseField && !Volume->ResponseField->HasGpuData())
+		if (Volume->ResponseField && !Volume->ResponseField->HasGpuData())
 		{
 			Volume->ResponseField->RestoreGpuFromSaved();
 		}
 	}
 }
 
+void URRFGISubsystem::Tick(float DeltaTime)
+{
+	RestorePendingVolumes();
+}
+
 TStatId URRFGISubsystem::GetStatId() const
 {
 	RETURN_QUICK_DECLARE_CYCLE_STAT(URRFGISubsystem, STATGROUP_Tickables);
+}
+
+bool URRFGISubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
+{
+	return WorldType == EWorldType::Game
+		|| WorldType == EWorldType::PIE
+		|| WorldType == EWorldType::Editor;
 }
 
 void URRFGISubsystem::RegisterVolume(ARRFGIVolume* Volume)
@@ -44,15 +57,24 @@ void URRFGISubsystem::RegisterVolume(ARRFGIVolume* Volume)
 		return;
 	}
 
+	bool bAlreadyRegistered = false;
 	for (const TWeakObjectPtr<ARRFGIVolume>& Existing : Volumes)
 	{
 		if (Existing.Get() == Volume)
 		{
-			return;
+			bAlreadyRegistered = true;
+			break;
 		}
 	}
+	if (!bAlreadyRegistered)
+	{
+		Volumes.Add(Volume);
+	}
 
-	Volumes.Add(Volume);
+	if (Volume->ResponseField)
+	{
+		Volume->ResponseField->RequestGpuRestore();
+	}
 }
 
 void URRFGISubsystem::UnregisterVolume(ARRFGIVolume* Volume)
@@ -69,10 +91,10 @@ bool URRFGISubsystem::HasEnabledVolume() const
 	{
 		if (const ARRFGIVolume* Volume = WeakVolume.Get())
 		{
-		if (Volume->bEnabled && Volume->ResponseField && Volume->ResponseField->HasGpuData())
-		{
-			return true;
-		}
+			if (Volume->bEnabled && Volume->ResponseField && Volume->ResponseField->HasGpuData())
+			{
+				return true;
+			}
 		}
 	}
 	return false;

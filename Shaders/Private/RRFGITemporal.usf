@@ -93,11 +93,13 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	float3 HistoryRGB = clamp(History.rgb, MinC, MaxC);
-	float ColorReject = saturate(length(History.rgb - Current.rgb) * 1.6);
-	float AOReject = saturate(abs(History.a - Current.a) * 4.0);
-	float MotionReject = saturate((MotionPx - 8.0) / 24.0);
-	float Alpha = max(TemporalAlpha, max(ColorReject * 0.2, max(AOReject * 0.2, MotionReject)));
+	float Lum = dot(Current.rgb, float3(0.2126, 0.7152, 0.0722));
+	float Pad = lerp(0.08, 0.012, saturate(Lum * 8.0));
+	float3 HistoryRGB = clamp(History.rgb, MinC - Pad, MaxC + Pad);
+	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.35, 1.2, saturate(Lum * 4.0)));
+	float AOReject = saturate(abs(History.a - Current.a) * 1.5);
+	float MotionReject = saturate((MotionPx - 12.0) / 36.0);
+	float Alpha = max(TemporalAlpha * lerp(0.45, 1.0, saturate(Lum * 6.0)), max(ColorReject * 0.12, max(AOReject * 0.08, MotionReject)));
 	Alpha = saturate(Alpha);
 	float AO = lerp(History.a, Current.a, Alpha);
 	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));

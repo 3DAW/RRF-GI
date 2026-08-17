@@ -318,6 +318,25 @@ class FRRFGIGpuPreviewCS : public FGlobalShader
 	}
 };
 
+class FRRFGIGpuDumpCS : public FGlobalShader
+{
+	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIGpuDumpCS, RRFGISHADERS_API);
+	SHADER_USE_PARAMETER_STRUCT(FRRFGIGpuDumpCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, IrradianceVolume)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, VisibilityVolume)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint2>, OutPacked)
+		SHADER_PARAMETER(FIntVector, VolumeDim)
+		SHADER_PARAMETER(uint32, VoxelCount)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
 class FRRFGIGpuPackCS : public FGlobalShader
 {
 	DECLARE_EXPORTED_GLOBAL_SHADER(FRRFGIGpuPackCS, RRFGISHADERS_API);

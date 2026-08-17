@@ -13,6 +13,7 @@
 #include "GlobalShader.h"
 #include "RHICommandList.h"
 #include "RHIGlobals.h"
+#include "RHI.h"
 #include "RenderingThread.h"
 #include "RendererInterface.h"
 #include "RenderTargetPool.h"
@@ -32,6 +33,8 @@
 #if WITH_EDITORONLY_DATA
 #include "MeshDescription.h"
 #endif
+#include "Misc/Compression.h"
+#include "Math/Float16Color.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRRFGIGpuBake, Log, All);
 
@@ -521,22 +524,31 @@ bool RRFGIRunGpuBake(
 					FComputeShaderUtils::GetGroupCount(static_cast<int32>(TriangleCount), 64));
 			}
 
+			TCHAR IrrDebugName[64];
+			TCHAR VisDebugName[64];
+			TCHAR GpuIrrName[64];
+			TCHAR GpuVisName[64];
+			FCString::Snprintf(IrrDebugName, UE_ARRAY_COUNT(IrrDebugName), TEXT("RRFGI.IrradianceVolume.%d"), Dim);
+			FCString::Snprintf(VisDebugName, UE_ARRAY_COUNT(VisDebugName), TEXT("RRFGI.VisibilityVolume.%d"), Dim);
+			FCString::Snprintf(GpuIrrName, UE_ARRAY_COUNT(GpuIrrName), TEXT("RRFGI.GpuIrradiance.%d"), Dim);
+			FCString::Snprintf(GpuVisName, UE_ARRAY_COUNT(GpuVisName), TEXT("RRFGI.GpuVisibility.%d"), Dim);
+
 			FRHITextureCreateDesc IrradianceDesc = FRHITextureCreateDesc::Create3D(
-				TEXT("RRFGI.IrradianceVolume"),
+				IrrDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
-				TEXT("RRFGI.VisibilityVolume"),
+				VisDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
 
-			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, TEXT("RRFGI.GpuIrradiance")));
-			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, TEXT("RRFGI.GpuVisibility")));
+			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, GpuIrrName));
+			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, GpuVisName));
 
 			{
 				FRRFGIGpuBakeCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIGpuBakeCS::FParameters>();
@@ -791,6 +803,204 @@ namespace
 	}
 }
 
+bool RRFGIPackDenseBake(
+	const TArray<FFloat16Color>& Irradiance,
+	const TArray<FFloat16Color>& Visibility,
+	int32 Dim,
+	const FBox& WorldBounds,
+	const FRRFGIStoredVolumeState& State,
+	TArray<uint8>& OutBlob)
+{
+	OutBlob.Reset();
+	const int32 VoxelCount = Dim * Dim * Dim;
+	if (Dim < 8 || Irradiance.Num() != VoxelCount || Visibility.Num() != VoxelCount)
+	{
+		return false;
+	}
+
+	const int32 UncompressedBytes = VoxelCount * 2 * static_cast<int32>(sizeof(FFloat16Color));
+	TArray<uint8> Raw;
+	Raw.SetNumUninitialized(UncompressedBytes);
+	FMemory::Memcpy(Raw.GetData(), Irradiance.GetData(), VoxelCount * sizeof(FFloat16Color));
+	FMemory::Memcpy(Raw.GetData() + VoxelCount * sizeof(FFloat16Color), Visibility.GetData(), VoxelCount * sizeof(FFloat16Color));
+
+	int32 PackedBytes = FCompression::CompressMemoryBound(NAME_Zlib, UncompressedBytes);
+	TArray<uint8> Packed;
+	Packed.SetNumUninitialized(PackedBytes);
+	const bool bCompressedOk = FCompression::CompressMemory(
+		NAME_Zlib,
+		Packed.GetData(),
+		PackedBytes,
+		Raw.GetData(),
+		UncompressedBytes);
+	if (!bCompressedOk || PackedBytes <= 0 || PackedBytes >= UncompressedBytes)
+	{
+		Packed = MoveTemp(Raw);
+		PackedBytes = UncompressedBytes;
+	}
+	else
+	{
+		Packed.SetNum(PackedBytes);
+	}
+
+	OutBlob.SetNumUninitialized(RRFGIBakeDenseHeaderBytes + PackedBytes);
+	RRFGIWriteBakeHeader(OutBlob.GetData(), Dim, VoxelCount, WorldBounds, &State, RRFGIBakeMagicV4);
+	const uint32 Sizes[2] = { static_cast<uint32>(UncompressedBytes), static_cast<uint32>(PackedBytes) };
+	FMemory::Memcpy(OutBlob.GetData() + RRFGIBakeHeaderV3Bytes, Sizes, sizeof(Sizes));
+	FMemory::Memcpy(OutBlob.GetData() + RRFGIBakeDenseHeaderBytes, Packed.GetData(), PackedBytes);
+
+	UE_LOG(LogRRFGIGpuBake, Display,
+		TEXT("RRF-GI packed dense %d^3 volume (%.2f MB) into the level actor."),
+		Dim, OutBlob.Num() / (1024.0f * 1024.0f));
+	return true;
+}
+
+bool RRFGIUnpackDenseBake(
+	const TArray<uint8>& Blob,
+	TArray<FFloat16Color>& OutIrradiance,
+	TArray<FFloat16Color>& OutVisibility,
+	int32& OutDim,
+	FBox& OutBounds)
+{
+	OutIrradiance.Reset();
+	OutVisibility.Reset();
+	OutDim = 0;
+	OutBounds = FBox(ForceInit);
+	int32 Count = 0;
+	int32 HeaderBytes = 0;
+	if (!RRFGIIsDenseBakeBlob(Blob) || !RRFGIParseBakeBlob(Blob, OutDim, Count, HeaderBytes, OutBounds))
+	{
+		return false;
+	}
+
+	const int32 VoxelCount = OutDim * OutDim * OutDim;
+	uint32 Sizes[2] = { 0, 0 };
+	FMemory::Memcpy(Sizes, Blob.GetData() + RRFGIBakeHeaderV3Bytes, sizeof(Sizes));
+	const int32 UncompressedBytes = static_cast<int32>(Sizes[0]);
+	const int32 PackedBytes = static_cast<int32>(Sizes[1]);
+	if (VoxelCount != Count || UncompressedBytes != VoxelCount * 2 * static_cast<int32>(sizeof(FFloat16Color))
+		|| PackedBytes <= 0 || Blob.Num() < RRFGIBakeDenseHeaderBytes + PackedBytes)
+	{
+		UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI dense bake payload is the wrong size for %d^3."), OutDim);
+		return false;
+	}
+
+	TArray<uint8> Raw;
+	Raw.SetNumUninitialized(UncompressedBytes);
+	const uint8* Packed = Blob.GetData() + RRFGIBakeDenseHeaderBytes;
+	if (PackedBytes == UncompressedBytes)
+	{
+		FMemory::Memcpy(Raw.GetData(), Packed, UncompressedBytes);
+	}
+	else if (!FCompression::UncompressMemory(NAME_Zlib, Raw.GetData(), UncompressedBytes, Packed, PackedBytes))
+	{
+		UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI could not decompress dense bake %d^3."), OutDim);
+		return false;
+	}
+
+	OutIrradiance.SetNumUninitialized(VoxelCount);
+	OutVisibility.SetNumUninitialized(VoxelCount);
+	FMemory::Memcpy(OutIrradiance.GetData(), Raw.GetData(), VoxelCount * sizeof(FFloat16Color));
+	FMemory::Memcpy(OutVisibility.GetData(), Raw.GetData() + VoxelCount * sizeof(FFloat16Color), VoxelCount * sizeof(FFloat16Color));
+	return true;
+}
+
+bool RRFGIReadbackDenseVolume(
+	FTextureRHIRef IrradianceRHI,
+	FTextureRHIRef VisibilityRHI,
+	int32 Dim,
+	TArray<FFloat16Color>& OutIrradiance,
+	TArray<FFloat16Color>& OutVisibility)
+{
+	OutIrradiance.Reset();
+	OutVisibility.Reset();
+	if (!IrradianceRHI.IsValid() || !VisibilityRHI.IsValid() || Dim < 8)
+	{
+		return false;
+	}
+
+	const int32 VoxelCount = Dim * Dim * Dim;
+	const uint32 PackedBytes = static_cast<uint32>(VoxelCount * 2 * 8);
+	TSharedPtr<FRHIGPUBufferReadback> Readback = MakeShared<FRHIGPUBufferReadback>(TEXT("RRFGI.DenseDump"));
+	TSharedRef<int32> bDispatched = MakeShared<int32>(0);
+
+	ENQUEUE_RENDER_COMMAND(RRFGIDenseDump)(
+		[IrradianceRHI, VisibilityRHI, Dim, VoxelCount, PackedBytes, Readback, bDispatched](FRHICommandListImmediate& RHICmdList)
+		{
+			TShaderMapRef<FRRFGIGpuDumpCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			if (!ComputeShader.IsValid())
+			{
+				return;
+			}
+
+			FRDGBuilder GraphBuilder(RHICmdList);
+			TCHAR IrrName[64];
+			TCHAR VisName[64];
+			FCString::Snprintf(IrrName, UE_ARRAY_COUNT(IrrName), TEXT("RRFGI.DumpIrr.%d"), Dim);
+			FCString::Snprintf(VisName, UE_ARRAY_COUNT(VisName), TEXT("RRFGI.DumpVis.%d"), Dim);
+			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(IrradianceRHI, IrrName));
+			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(VisibilityRHI, VisName));
+			FRDGBufferRef PackedBuffer = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateStructuredDesc(8, VoxelCount * 2),
+				TEXT("RRFGI.DensePacked"));
+			FRRFGIGpuDumpCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIGpuDumpCS::FParameters>();
+			Parameters->IrradianceVolume = IrradianceRDG;
+			Parameters->VisibilityVolume = VisibilityRDG;
+			Parameters->OutPacked = GraphBuilder.CreateUAV(PackedBuffer, PF_R32G32_UINT);
+			Parameters->VolumeDim = FIntVector(Dim, Dim, Dim);
+			Parameters->VoxelCount = static_cast<uint32>(VoxelCount);
+			FIntVector Groups(
+				FMath::DivideAndRoundUp(Dim, 4),
+				FMath::DivideAndRoundUp(Dim, 4),
+				FMath::DivideAndRoundUp(Dim, 4));
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("RRFGI.DenseDump"),
+				ComputeShader,
+				Parameters,
+				Groups);
+			AddEnqueueCopyPass(GraphBuilder, Readback.Get(), PackedBuffer, PackedBytes);
+			GraphBuilder.Execute();
+			*bDispatched = 1;
+		});
+	FlushRenderingCommands();
+
+	if (*bDispatched == 0 || !PollGpuReadback(Readback, TEXT("dense volume")))
+	{
+		return false;
+	}
+
+	struct FCopy
+	{
+		TArray<FFloat16Color> Irradiance;
+		TArray<FFloat16Color> Visibility;
+		int32 bDone = 0;
+	};
+	TSharedRef<FCopy> Copy = MakeShared<FCopy>();
+	ENQUEUE_RENDER_COMMAND(RRFGILockDenseDump)(
+		[Readback, Copy, VoxelCount, PackedBytes](FRHICommandListImmediate&)
+		{
+			Copy->Irradiance.SetNumUninitialized(VoxelCount);
+			Copy->Visibility.SetNumUninitialized(VoxelCount);
+			if (const uint8* Src = static_cast<const uint8*>(Readback->Lock(PackedBytes)))
+			{
+				FMemory::Memcpy(Copy->Irradiance.GetData(), Src, VoxelCount * sizeof(FFloat16Color));
+				FMemory::Memcpy(Copy->Visibility.GetData(), Src + VoxelCount * sizeof(FFloat16Color), VoxelCount * sizeof(FFloat16Color));
+			}
+			Readback->Unlock();
+			FPlatformAtomics::InterlockedExchange(&Copy->bDone, 1);
+		});
+	FlushRenderingCommands();
+	if (Copy->bDone == 0 || Copy->Irradiance.Num() != VoxelCount)
+	{
+		return false;
+	}
+
+	OutIrradiance = MoveTemp(Copy->Irradiance);
+	OutVisibility = MoveTemp(Copy->Visibility);
+	return true;
+}
+
 bool RRFGIReadbackGpuBake(
 	FTextureRHIRef IrradianceRHI,
 	FTextureRHIRef VisibilityRHI,
@@ -960,6 +1170,21 @@ bool RRFGIReadbackGpuBake(
 	return OutBlob.Num() > RRFGIBakeHeaderV3Bytes;
 }
 
+bool RRFGIAreGpuRestoreShadersReady()
+{
+	if (!GIsRHIInitialized)
+	{
+		return false;
+	}
+	const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+	if (!ShaderMap)
+	{
+		return false;
+	}
+	TShaderMapRef<FRRFGIGpuScatterCS> ScatterShader(ShaderMap);
+	return ScatterShader.IsValid();
+}
+
 bool RRFGIRestoreGpuBake(
 	const TArray<uint8>& Blob,
 	FTextureRHIRef& OutIrradianceRHI,
@@ -1006,11 +1231,12 @@ bool RRFGIRestoreGpuBake(
 		bool bSuccess = false;
 	};
 	TSharedRef<FResult> Result = MakeShared<FResult>();
-	FEvent* Done = FPlatformProcess::GetSynchEventFromPool(true);
 	TArray<FGpuPacked4> PackedCopy = MoveTemp(Packed);
+	static int32 RestoreTextureId = 0;
+	const int32 NameId = FPlatformAtomics::InterlockedIncrement(&RestoreTextureId);
 
 	ENQUEUE_RENDER_COMMAND(RRFGIGpuRestore)(
-		[Result, Done, PackedCopy = MoveTemp(PackedCopy), Dim, VoxelCount](FRHICommandListImmediate& RHICmdList) mutable
+		[Result, PackedCopy = MoveTemp(PackedCopy), Dim, VoxelCount, NameId](FRHICommandListImmediate& RHICmdList) mutable
 		{
 			FRDGBuilder GraphBuilder(RHICmdList);
 			FRDGBufferRef VoxelBuffer = CreateStructuredBuffer(
@@ -1019,24 +1245,40 @@ bool RRFGIRestoreGpuBake(
 				PackedCopy,
 				ERDGInitialDataFlags::None);
 
+			TCHAR IrrDebugName[64];
+			TCHAR VisDebugName[64];
+			TCHAR RestoreIrrName[64];
+			TCHAR RestoreVisName[64];
+			FCString::Snprintf(IrrDebugName, UE_ARRAY_COUNT(IrrDebugName), TEXT("RRFGI.IrradianceVolume.%d.%d"), Dim, NameId);
+			FCString::Snprintf(VisDebugName, UE_ARRAY_COUNT(VisDebugName), TEXT("RRFGI.VisibilityVolume.%d.%d"), Dim, NameId);
+			FCString::Snprintf(RestoreIrrName, UE_ARRAY_COUNT(RestoreIrrName), TEXT("RRFGI.RestoreIrr.%d.%d"), Dim, NameId);
+			FCString::Snprintf(RestoreVisName, UE_ARRAY_COUNT(RestoreVisName), TEXT("RRFGI.RestoreVis.%d.%d"), Dim, NameId);
+
 			FRHITextureCreateDesc IrradianceDesc = FRHITextureCreateDesc::Create3D(
-				TEXT("RRFGI.IrradianceVolume"),
+				IrrDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
-				TEXT("RRFGI.VisibilityVolume"),
+				VisDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
 
-			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, TEXT("RRFGI.RestoreIrr")));
-			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, TEXT("RRFGI.RestoreVis")));
+			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, RestoreIrrName));
+			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, RestoreVisName));
 			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(IrradianceRDG), FLinearColor::Black);
 			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(VisibilityRDG), FLinearColor::Black);
+
+			TShaderMapRef<FRRFGIGpuScatterCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			if (!ComputeShader.IsValid())
+			{
+				GraphBuilder.Execute();
+				return;
+			}
 
 			FRRFGIGpuScatterCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIGpuScatterCS::FParameters>();
 			Parameters->Voxels = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(VoxelBuffer));
@@ -1045,25 +1287,16 @@ bool RRFGIRestoreGpuBake(
 			Parameters->VolumeDim = FIntVector(Dim, Dim, Dim);
 			Parameters->VoxelCount = static_cast<uint32>(VoxelCount);
 
-			TShaderMapRef<FRRFGIGpuScatterCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-			if (ComputeShader.IsValid())
-			{
-				FComputeShaderUtils::AddPass(
-					GraphBuilder,
-					RDG_EVENT_NAME("RRFGI.RestoreScatter"),
-					ComputeShader,
-					Parameters,
-					FComputeShaderUtils::GetGroupCount(VoxelCount, 64));
-				AddVolumeFilterPasses(GraphBuilder, IrradianceRDG, VisibilityRDG, Dim, 2, 1);
-				Result->bSuccess = true;
-			}
-
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("RRFGI.RestoreScatter"),
+				ComputeShader,
+				Parameters,
+				FComputeShaderUtils::GetGroupCount(VoxelCount, 64));
+			AddVolumeFilterPasses(GraphBuilder, IrradianceRDG, VisibilityRDG, Dim, 2, 1);
+			Result->bSuccess = true;
 			GraphBuilder.Execute();
-			Done->Trigger();
 		});
-
-	Done->Wait();
-	FPlatformProcess::ReturnSynchEventToPool(Done);
 	FlushRenderingCommands();
 
 	if (!Result->bSuccess || !Result->IrradianceRHI.IsValid())

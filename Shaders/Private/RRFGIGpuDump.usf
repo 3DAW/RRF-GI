@@ -1,0 +1,31 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D IrradianceVolume;
+Texture3D VisibilityVolume;
+RWStructuredBuffer<uint2> OutPacked;
+int3 VolumeDim;
+uint VoxelCount;
+
+uint2 PackHalf4(float4 Value)
+{
+	return uint2(
+		f32tof16(Value.x) | (f32tof16(Value.y) << 16),
+		f32tof16(Value.z) | (f32tof16(Value.w) << 16));
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	uint Index = DispatchThreadId.x
+		+ DispatchThreadId.y * uint(VolumeDim.x)
+		+ DispatchThreadId.z * uint(VolumeDim.x * VolumeDim.y);
+	OutPacked[Index] = PackHalf4(IrradianceVolume.Load(int4(DispatchThreadId, 0)));
+	OutPacked[VoxelCount + Index] = PackHalf4(VisibilityVolume.Load(int4(DispatchThreadId, 0)));
+}

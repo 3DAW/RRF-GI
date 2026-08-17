@@ -7,6 +7,7 @@
 #include "RHI.h"
 #include "RHIResources.h"
 #include "RHIGPUReadback.h"
+#include "Serialization/BulkData.h"
 #include "RRFGITypes.h"
 #include "RRFGIVolumeComponent.generated.h"
 
@@ -26,11 +27,17 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void BeginDestroy() override;
 	virtual void PostLoad() override;
+	virtual void PostDuplicate(EDuplicateMode::Type DuplicateMode) override;
+#if WITH_EDITOR
+	virtual void PostEditImport() override;
+#endif
 	virtual void Serialize(FArchive& Ar) override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 	void CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview);
 
 	FBox GetWorldBounds() const;
+	FBox GetEvaluateBounds() const;
 	FIntVector GetResolution() const { return Resolution; }
 	bool HasGpuData() const { return bHasGpuData; }
 	bool HasBakedLightShadows() const { return bBakedLightShadows; }
@@ -42,6 +49,9 @@ public:
 
 	void SetIntensityScale(float InScale) { IntensityScale = InScale; }
 	void RestoreGpuFromSaved();
+	void RequestGpuRestore();
+	void EnsureBakeId();
+	void AssignNewBakeId();
 	void RebuildBakePreview(const FRRFGIPreviewSettings& Preview);
 	bool StoreCapturedGI(const FRRFGIPreviewSettings& Preview);
 	void PollPreviewReadback(const FRRFGIPreviewSettings& Preview);
@@ -67,6 +77,13 @@ private:
 	void ApplySettingsToOwner();
 	void MarkOwnerDirty() const;
 	void ApplyCapturedBounds(const FBox& WorldBounds);
+	void StopRestoreTickIfIdle();
+	bool CanUploadGpu() const;
+	void CopyBlobToBulk();
+	void CopyBulkToBlob();
+	FString GetMapFolderName() const;
+	FString MakeSidecarRelativePath() const;
+	bool SidecarPathBelongsHere(const FString& RelativePath) const;
 	FString GetExternalBakePath() const;
 	bool WriteExternalBakeFile();
 	bool ReadExternalBakeFile();
@@ -86,8 +103,21 @@ private:
 	UPROPERTY()
 	bool bBakedLightShadows = false;
 
+	/** Compact bake payload. Kept as UPROPERTY so old maps still load; new saves put the bytes in SavedBakeBulk. */
 	UPROPERTY()
 	TArray<uint8> SavedBakeBlob;
+
+	UPROPERTY()
+	uint8 bHasBakeBulk = 0;
+
+	UPROPERTY()
+	int32 BakeSerial = 0;
+
+	FByteBulkData SavedBakeBulk;
+
+	/** Stable per-volume id. Actor labels can match across maps; this file name cannot. */
+	UPROPERTY()
+	FGuid BakeId;
 
 	UPROPERTY()
 	FString StoredBakeRelativePath;
@@ -99,6 +129,8 @@ private:
 	bool bHasStoredLook = false;
 
 	bool bAppliedStoredLook = false;
+	bool bRestoreInProgress = false;
+	bool bLoggedMissingBake = false;
 
 	TArray<FRRFGISavedVoxel> SavedVoxels;
 	TArray<FRRFGIBakePreviewPoint> BakePreview;

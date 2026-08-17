@@ -18,11 +18,15 @@ public:
 	virtual void Deinitialize() override;
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override;
+	virtual bool IsTickable() const override { return !IsTemplate(); }
 	virtual bool IsTickableInEditor() const override { return true; }
+	virtual bool IsTickableWhenPaused() const override { return true; }
+	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 
 	void RegisterVolume(ARRFGIVolume* Volume);
 	void UnregisterVolume(ARRFGIVolume* Volume);
 	bool HasEnabledVolume() const;
+	void RestorePendingVolumes();
 
 	const TArray<TWeakObjectPtr<ARRFGIVolume>>& GetVolumes() const { return Volumes; }
 

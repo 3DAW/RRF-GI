@@ -26,6 +26,8 @@
 #include "Math/SHMath.h"
 #include "Engine/Texture2D.h"
 #include "TextureResource.h"
+#include "Misc/ScopeLock.h"
+#include "HAL/CriticalSection.h"
 
 namespace RRFGI
 {
@@ -244,9 +246,10 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	const UWorld* World = InView.Family && InView.Family->Scene ? InView.Family->Scene->GetWorld() : nullptr;
 	if (URRFGISubsystem* Subsystem = URRFGISubsystem::Get(World))
 	{
-		float BestVolume = 0.0f;
+		float BestVolume = -1.0f;
 		float BestAmbient = 0.0f;
 		ARRFGIVolume* AmbientVolume = nullptr;
+		const FVector ViewOrigin = InView.ViewMatrices.GetViewOrigin();
 		for (const TWeakObjectPtr<ARRFGIVolume>& WeakVolume : Subsystem->GetVolumes())
 		{
 			ARRFGIVolume* Volume = WeakVolume.Get();
@@ -255,7 +258,8 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				continue;
 			}
 
-			const float VolumeSize = Volume->GetBounds().GetBox().GetVolume();
+			const FBox ActorBox = Volume->GetBounds().GetBox();
+			const float VolumeSize = ActorBox.GetVolume();
 			if (VolumeSize >= BestAmbient)
 			{
 				BestAmbient = VolumeSize;
@@ -267,14 +271,16 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				continue;
 			}
 
-			if (VolumeSize >= BestVolume)
+			const bool bContainsView = ActorBox.IsValid && ActorBox.IsInsideOrOn(ViewOrigin);
+			const float Score = VolumeSize * (bContainsView ? 8.0f : 1.0f);
+			if (Score >= BestVolume)
 			{
-				BestVolume = VolumeSize;
+				BestVolume = Score;
 				AmbientVolume = Volume;
 				bHasVolume = true;
 				VolumeIrradiance = Volume->ResponseField->IrradianceVolumeRHI;
 				VolumeVisibility = Volume->ResponseField->VisibilityVolumeRHI;
-				const FBox Box = Volume->ResponseField->GetWorldBounds();
+				const FBox Box = Volume->ResponseField->GetEvaluateBounds();
 				VolumeWorldMin = FVector3f(Box.Min);
 				VolumeWorldSize = FVector3f(Box.Max - Box.Min);
 				const FIntVector Dims = Volume->ResponseField->GetResolution();
@@ -332,6 +338,86 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	{
 		FilterStrength = FMath::Clamp(FilterCVar, 0.0f, 1.0f);
 	}
+
+	PublishPassState(InView);
+}
+
+namespace
+{
+	uint64 RRFGIMakePassKey(const FSceneView& View)
+	{
+		if (View.State)
+		{
+			return reinterpret_cast<uint64>(View.State);
+		}
+		if (View.Family && View.Family->Scene)
+		{
+			return reinterpret_cast<uint64>(View.Family->Scene);
+		}
+		return 1;
+	}
+}
+
+FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() const
+{
+	FRRFGIPassState P;
+	P.bHasVolume = bHasVolume;
+	P.VolumeIrradiance = VolumeIrradiance;
+	P.VolumeVisibility = VolumeVisibility;
+	P.VolumeWorldMin = VolumeWorldMin;
+	P.VolumeWorldSize = VolumeWorldSize;
+	P.VolumeDimensions = VolumeDimensions;
+	FMemory::Memcpy(P.LightBasis, LightBasis, sizeof(LightBasis));
+	FMemory::Memcpy(P.LightPosRadius, LightPosRadius, sizeof(LightPosRadius));
+	FMemory::Memcpy(P.LightColorSpot, LightColorSpot, sizeof(LightColorSpot));
+	FMemory::Memcpy(P.LightDirType, LightDirType, sizeof(LightDirType));
+	P.SceneLightCount = SceneLightCount;
+	P.Intensity = Intensity;
+	P.ContactRadius = ContactRadius;
+	P.ContactFalloff = ContactFalloff;
+	P.AOContrast = AOContrast;
+	P.ContactStrength = ContactStrength;
+	P.bDenoise = bDenoise;
+	P.DenoiseIterations = DenoiseIterations;
+	P.DenoiseMethod = DenoiseMethod;
+	P.DenoiseStrength = DenoiseStrength;
+	P.DenoiseSigmaSpatial = DenoiseSigmaSpatial;
+	P.DenoiseSigmaRange = DenoiseSigmaRange;
+	P.DenoiseSearchRadius = DenoiseSearchRadius;
+	P.DenoisePatchRadius = DenoisePatchRadius;
+	P.DenoiseWaveletThreshold = DenoiseWaveletThreshold;
+	P.TemporalAlpha = TemporalAlpha;
+	P.bContactCorrection = bContactCorrection;
+	P.bTemporalReconstruction = bTemporalReconstruction;
+	P.bScreenSpaceGI = bScreenSpaceGI;
+	P.ScreenSpaceGIStrength = ScreenSpaceGIStrength;
+	P.ScreenSpaceGIDistance = ScreenSpaceGIDistance;
+	P.FilterStrength = FilterStrength;
+	P.Bounce1 = Bounce1;
+	P.Bounce2 = Bounce2;
+	P.Bounce3 = Bounce3;
+	P.PreserveDirect = PreserveDirect;
+	P.CompositeMode = CompositeMode;
+	P.DebugMode = DebugMode;
+	P.bAmbientEnable = bAmbientEnable;
+	P.bHasAmbientHDRI = bHasAmbientHDRI;
+	P.AmbientHDRI = AmbientHDRI;
+	P.AmbientColor = AmbientColor;
+	P.AmbientIntensity = AmbientIntensity;
+	P.AmbientExposure = AmbientExposure;
+	P.AmbientContrast = AmbientContrast;
+	P.AmbientSaturation = AmbientSaturation;
+	P.AmbientRotation = AmbientRotation;
+	P.AmbientShadowFill = AmbientShadowFill;
+	return P;
+}
+
+void FRRFGIViewExtension::PublishPassState(const FSceneView& InView)
+{
+	FRRFGIPassState Captured = CapturePassState();
+	const uint64 Key = RRFGIMakePassKey(InView);
+	FScopeLock Lock(&PassStateCS);
+	PassByScene.Add(Key, MoveTemp(Captured));
 }
 
 void FRRFGIViewExtension::GatherLightBasis(const FSceneView& View)
@@ -453,7 +539,17 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	const FSceneView& View,
 	const FPostProcessingInputs& Inputs)
 {
-	if (!View.bIsViewInfo || RRFGI::CVarEnable.GetValueOnRenderThread() == 0 || !bHasVolume)
+	const uint64 PassKey = RRFGIMakePassKey(View);
+	FRRFGIPassState P;
+	{
+		FScopeLock Lock(&PassStateCS);
+		if (const FRRFGIPassState* Found = PassByScene.Find(PassKey))
+		{
+			P = *Found;
+		}
+	}
+
+	if (!View.bIsViewInfo || RRFGI::CVarEnable.GetValueOnRenderThread() == 0 || !P.bHasVolume)
 	{
 		return;
 	}
@@ -465,6 +561,12 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 
 	const FSceneTextureUniformParameters* SceneTextures = Inputs.SceneTextures->GetContents();
 	if (!SceneTextures)
+	{
+		return;
+	}
+
+	TShaderMapRef<FRRFGIEvaluateCS> EvaluateShaderCheck(GetGlobalShaderMap(View.GetFeatureLevel()));
+	if (!EvaluateShaderCheck.IsValid())
 	{
 		return;
 	}
@@ -501,11 +603,15 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 
 	FRDGTextureRef VolumeIrradianceRDG;
 	FRDGTextureRef VolumeVisibilityRDG;
-	if (bHasVolume && VolumeIrradiance.IsValid())
+	if (P.bHasVolume && P.VolumeIrradiance.IsValid())
 	{
-		VolumeIrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(VolumeIrradiance, TEXT("RRFGI.IrradianceVolume")));
-		VolumeVisibilityRDG = VolumeVisibility.IsValid()
-			? GraphBuilder.RegisterExternalTexture(CreateRenderTarget(VolumeVisibility, TEXT("RRFGI.VisibilityVolume")))
+		TCHAR IrrName[64];
+		TCHAR VisName[64];
+		FCString::Snprintf(IrrName, UE_ARRAY_COUNT(IrrName), TEXT("RRFGI.VolIrr.%p"), P.VolumeIrradiance.GetReference());
+		FCString::Snprintf(VisName, UE_ARRAY_COUNT(VisName), TEXT("RRFGI.VolVis.%p"), P.VolumeVisibility.IsValid() ? P.VolumeVisibility.GetReference() : P.VolumeIrradiance.GetReference());
+		VolumeIrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(P.VolumeIrradiance, IrrName));
+		VolumeVisibilityRDG = P.VolumeVisibility.IsValid()
+			? GraphBuilder.RegisterExternalTexture(CreateRenderTarget(P.VolumeVisibility, VisName))
 			: VolumeIrradianceRDG;
 	}
 	else
@@ -532,30 +638,32 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->OutIndirect = GraphBuilder.CreateUAV(Indirect);
 		for (int32 i = 0; i < 16; ++i)
 		{
-			Parameters->LightBasis[i] = LightBasis[i];
-			Parameters->LightPosRadius[i] = LightPosRadius[i];
-			Parameters->LightColorSpot[i] = LightColorSpot[i];
-			Parameters->LightDirType[i] = LightDirType[i];
+			Parameters->LightBasis[i] = P.LightBasis[i];
+			Parameters->LightPosRadius[i] = P.LightPosRadius[i];
+			Parameters->LightColorSpot[i] = P.LightColorSpot[i];
+			Parameters->LightDirType[i] = P.LightDirType[i];
 		}
 		Parameters->ClipToTranslatedWorld = ClipToTranslatedWorld;
 		Parameters->PreViewTranslation = PreViewTranslation;
 		Parameters->CameraWorldPos = FVector3f(View.ViewMatrices.GetViewOrigin());
-		Parameters->VolumeWorldMin = VolumeWorldMin;
+		Parameters->VolumeWorldMin = P.VolumeWorldMin;
 		Parameters->VolumeWorldSize = FVector3f(
-			FMath::Max(VolumeWorldSize.X, 1.0f),
-			FMath::Max(VolumeWorldSize.Y, 1.0f),
-			FMath::Max(VolumeWorldSize.Z, 1.0f));
-		Parameters->VolumeDimensions = VolumeDimensions;
+			FMath::Max(P.VolumeWorldSize.X, 1.0f),
+			FMath::Max(P.VolumeWorldSize.Y, 1.0f),
+			FMath::Max(P.VolumeWorldSize.Z, 1.0f));
+		Parameters->VolumeDimensions = P.VolumeDimensions;
 		Parameters->InvTextureSize = InvTextureSize;
 		Parameters->ViewRectMin = ViewRectMin;
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->TextureSize = Extent;
-		Parameters->bHasVolume = bHasVolume ? 1u : 0u;
-		Parameters->LightCount = SceneLightCount;
-		Parameters->FilterStrength = FilterStrength;
-		if (bHasAmbientHDRI && AmbientHDRI.IsValid())
+		Parameters->bHasVolume = P.bHasVolume ? 1u : 0u;
+		Parameters->LightCount = P.SceneLightCount;
+		Parameters->FilterStrength = P.FilterStrength;
+		if (P.bHasAmbientHDRI && P.AmbientHDRI.IsValid())
 		{
-			Parameters->AmbientHDRI = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(AmbientHDRI, TEXT("RRFGI.AmbientHDRI")));
+			TCHAR HdriName[64];
+			FCString::Snprintf(HdriName, UE_ARRAY_COUNT(HdriName), TEXT("RRFGI.AmbientHDRI.%p"), P.AmbientHDRI.GetReference());
+			Parameters->AmbientHDRI = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(P.AmbientHDRI, HdriName));
 			Parameters->bHasAmbientHDRI = 1u;
 		}
 		else
@@ -571,14 +679,14 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 			Parameters->bHasAmbientHDRI = 0u;
 		}
 		Parameters->AmbientSampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Clamp, AM_Clamp>::GetRHI();
-		Parameters->bAmbientEnable = bAmbientEnable ? 1u : 0u;
-		Parameters->AmbientColor = AmbientColor;
-		Parameters->AmbientIntensity = AmbientIntensity;
-		Parameters->AmbientExposure = AmbientExposure;
-		Parameters->AmbientContrast = AmbientContrast;
-		Parameters->AmbientSaturation = AmbientSaturation;
-		Parameters->AmbientRotation = AmbientRotation;
-		Parameters->AmbientShadowFill = AmbientShadowFill;
+		Parameters->bAmbientEnable = P.bAmbientEnable ? 1u : 0u;
+		Parameters->AmbientColor = P.AmbientColor;
+		Parameters->AmbientIntensity = P.AmbientIntensity;
+		Parameters->AmbientExposure = P.AmbientExposure;
+		Parameters->AmbientContrast = P.AmbientContrast;
+		Parameters->AmbientSaturation = P.AmbientSaturation;
+		Parameters->AmbientRotation = P.AmbientRotation;
+		Parameters->AmbientShadowFill = P.AmbientShadowFill;
 
 		TShaderMapRef<FRRFGIEvaluateCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -590,7 +698,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	}
 
 	FRDGTextureRef AfterField = Indirect;
-	if (bScreenSpaceGI)
+	if (P.bScreenSpaceGI)
 	{
 		FRDGTextureRef ScreenMixed = GraphBuilder.CreateTexture(IndirectDesc, TEXT("RRFGI.ScreenGI"));
 		FRRFGIScreenGICS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIScreenGICS::FParameters>();
@@ -610,8 +718,8 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->ViewSize = FVector2f(static_cast<float>(ViewRect.Width()), static_cast<float>(ViewRect.Height()));
 		Parameters->TextureSize = Extent;
-		Parameters->Strength = ScreenSpaceGIStrength;
-		Parameters->MaxDistance = FMath::Clamp(ScreenSpaceGIDistance, 40.0f, 600.0f);
+		Parameters->Strength = P.ScreenSpaceGIStrength;
+		Parameters->MaxDistance = FMath::Clamp(P.ScreenSpaceGIDistance, 40.0f, 600.0f);
 
 		TShaderMapRef<FRRFGIScreenGICS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -624,7 +732,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	}
 
 	FRDGTextureRef AfterContact = AfterField;
-	if (bContactCorrection)
+	if (P.bContactCorrection)
 	{
 		FRRFGIContactCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGIContactCS::FParameters>();
 		Parameters->SceneDepthTexture = SceneDepth;
@@ -639,9 +747,9 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->ViewRectMin = ViewRectMin;
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->TextureSize = Extent;
-		Parameters->ContactRadius = ContactRadius;
-		Parameters->ContactFalloff = ContactFalloff;
-		Parameters->AOContrast = AOContrast;
+		Parameters->ContactRadius = P.ContactRadius;
+		Parameters->ContactFalloff = P.ContactFalloff;
+		Parameters->AOContrast = P.AOContrast;
 
 		TShaderMapRef<FRRFGIContactCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -654,10 +762,10 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	}
 
 	FRDGTextureRef AfterDenoise = AfterContact;
-	if (bDenoise)
+	if (P.bDenoise)
 	{
 		FRDGTextureRef Ping = AfterContact;
-		const int32 Iterations = DenoiseIterations;
+		const int32 Iterations = P.DenoiseIterations;
 		for (int32 Iteration = 0; Iteration < Iterations; ++Iteration)
 		{
 			FRDGTextureRef Pong = GraphBuilder.CreateTexture(IndirectDesc, TEXT("RRFGI.Denoise"));
@@ -678,18 +786,18 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 			Parameters->PhiDepth = 1.25f;
 			Parameters->PhiColor = 1.8f;
 			Parameters->CameraWorldPos = FVector3f(View.ViewMatrices.GetViewOrigin());
-			Parameters->DenoiseMethod = DenoiseMethod;
-			Parameters->SigmaSpatial = DenoiseSigmaSpatial;
-			Parameters->SigmaRange = DenoiseSigmaRange;
-			Parameters->SearchRadius = DenoiseSearchRadius;
-			Parameters->PatchRadius = DenoisePatchRadius;
-			Parameters->WaveletThreshold = DenoiseWaveletThreshold;
-			Parameters->Strength = DenoiseStrength;
+			Parameters->DenoiseMethod = P.DenoiseMethod;
+			Parameters->SigmaSpatial = P.DenoiseSigmaSpatial;
+			Parameters->SigmaRange = P.DenoiseSigmaRange;
+			Parameters->SearchRadius = P.DenoiseSearchRadius;
+			Parameters->PatchRadius = P.DenoisePatchRadius;
+			Parameters->WaveletThreshold = P.DenoiseWaveletThreshold;
+			Parameters->Strength = P.DenoiseStrength;
 
 			TShaderMapRef<FRRFGIDenoiseCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 			FComputeShaderUtils::AddPass(
 				GraphBuilder,
-				RDG_EVENT_NAME("RRFGI.Denoise %d m%d", 1 << Iteration, DenoiseMethod),
+				RDG_EVENT_NAME("RRFGI.Denoise %d m%d", 1 << Iteration, P.DenoiseMethod),
 				ComputeShader,
 				Parameters,
 				FComputeShaderUtils::GetGroupCount(Extent, FIntPoint(8, 8)));
@@ -701,9 +809,9 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	FRDGTextureRef AfterCleanup = AfterDenoise;
 	{
 		const float VoxelCm = FMath::Max3(
-			VolumeWorldSize.X / FMath::Max(VolumeDimensions.X, 1.0f),
-			VolumeWorldSize.Y / FMath::Max(VolumeDimensions.Y, 1.0f),
-			VolumeWorldSize.Z / FMath::Max(VolumeDimensions.Z, 1.0f));
+			P.VolumeWorldSize.X / FMath::Max(P.VolumeDimensions.X, 1.0f),
+			P.VolumeWorldSize.Y / FMath::Max(P.VolumeDimensions.Y, 1.0f),
+			P.VolumeWorldSize.Z / FMath::Max(P.VolumeDimensions.Z, 1.0f));
 		FRDGTextureRef Cleaned = GraphBuilder.CreateTexture(IndirectDesc, TEXT("RRFGI.Cleanup"));
 		FRRFGICleanupCS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGICleanupCS::FParameters>();
 		Parameters->SceneDepthTexture = SceneDepth;
@@ -719,7 +827,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->TextureSize = Extent;
 		Parameters->VoxelCm = FMath::Max(VoxelCm, 4.0f);
-		Parameters->FilterStrength = FilterStrength;
+		Parameters->FilterStrength = P.FilterStrength;
 		TShaderMapRef<FRRFGICleanupCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
@@ -731,14 +839,32 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	}
 
 	FRDGTextureRef FinalIndirect = AfterCleanup;
-	if (bTemporalReconstruction)
+	if (P.bTemporalReconstruction)
 	{
+		TSharedPtr<FHistory>& HistorySlot = HistoryByScene.FindOrAdd(PassKey);
+		if (!HistorySlot.IsValid())
+		{
+			HistorySlot = MakeShared<FHistory>();
+		}
+		FHistory& History = *HistorySlot;
+
 		FRDGTextureRef HistoryIndirectRDG = AfterCleanup;
 		uint32 bValidHistory = 0;
+		const uint64 WorldId = View.Family && View.Family->Scene && View.Family->Scene->GetWorld()
+			? reinterpret_cast<uint64>(View.Family->Scene->GetWorld())
+			: 0;
+		const uint64 VolumePtr = reinterpret_cast<uint64>(P.VolumeIrradiance.GetReference());
+		const bool bHistoryMatches =
+			History.Texture.IsValid()
+			&& History.Extent == Extent
+			&& History.WorldId == WorldId
+			&& History.VolumePtr == VolumePtr
+			&& History.VolumeMin.Equals(P.VolumeWorldMin, 1.0f)
+			&& History.VolumeSize.Equals(P.VolumeWorldSize, 1.0f);
 
-		if (HistoryIndirect.IsValid() && HistoryExtent == Extent)
+		if (bHistoryMatches)
 		{
-			HistoryIndirectRDG = GraphBuilder.RegisterExternalTexture(HistoryIndirect);
+			HistoryIndirectRDG = GraphBuilder.RegisterExternalTexture(History.Texture);
 			bValidHistory = 1;
 		}
 
@@ -761,7 +887,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->InvViewSize = InvViewSize;
 		Parameters->ViewSize = FVector2f(static_cast<float>(ViewRect.Width()), static_cast<float>(ViewRect.Height()));
 		Parameters->TextureSize = Extent;
-		Parameters->TemporalAlpha = TemporalAlpha;
+		Parameters->TemporalAlpha = P.TemporalAlpha;
 		Parameters->bValidHistory = bValidHistory;
 
 		TShaderMapRef<FRRFGITemporalCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
@@ -773,8 +899,12 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 			FComputeShaderUtils::GetGroupCount(Extent, FIntPoint(8, 8)));
 
 		FinalIndirect = TemporallyFiltered;
-		GraphBuilder.QueueTextureExtraction(TemporallyFiltered, &HistoryIndirect);
-		HistoryExtent = Extent;
+		GraphBuilder.QueueTextureExtraction(TemporallyFiltered, &History.Texture);
+		History.Extent = Extent;
+		History.WorldId = WorldId;
+		History.VolumePtr = VolumePtr;
+		History.VolumeMin = P.VolumeWorldMin;
+		History.VolumeSize = P.VolumeWorldSize;
 	}
 
 	{
@@ -786,15 +916,15 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->SceneBaseColorTexture = GBufferC;
 		Parameters->IndirectTexture = FinalIndirect;
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-		Parameters->Intensity = DebugMode != 0 ? 1.0f : Intensity;
-		Parameters->ContactStrength = ContactStrength;
-		Parameters->Bounce1 = Bounce1;
-		Parameters->Bounce2 = Bounce2;
-		Parameters->Bounce3 = Bounce3;
-		Parameters->PreserveDirect = PreserveDirect;
-		Parameters->CompositeMode = CompositeMode;
-		Parameters->DebugMode = static_cast<uint32>(FMath::Clamp(DebugMode, 0, 5));
-		Parameters->bHasVolume = bHasVolume ? 1u : 0u;
+		Parameters->Intensity = P.DebugMode != 0 ? 1.0f : P.Intensity;
+		Parameters->ContactStrength = P.ContactStrength;
+		Parameters->Bounce1 = P.Bounce1;
+		Parameters->Bounce2 = P.Bounce2;
+		Parameters->Bounce3 = P.Bounce3;
+		Parameters->PreserveDirect = P.PreserveDirect;
+		Parameters->CompositeMode = P.CompositeMode;
+		Parameters->DebugMode = static_cast<uint32>(FMath::Clamp(P.DebugMode, 0, 5));
+		Parameters->bHasVolume = P.bHasVolume ? 1u : 0u;
 		Parameters->RenderTargets[0] = FRenderTargetBinding(SceneColor, ERenderTargetLoadAction::ENoAction);
 
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());

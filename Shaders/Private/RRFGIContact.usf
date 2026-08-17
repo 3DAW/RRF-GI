@@ -68,7 +68,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	float WorldRadius = max(ContactRadius, 8.0);
-	float Noise = Hash12(WorldPos.xz * 0.031 + WorldPos.y * 0.017);
+	float Noise = Hash12(float2(DispatchThreadId.xy) * 0.73);
 	float Cavity = 0.0;
 	float WeightSum = 0.0;
 

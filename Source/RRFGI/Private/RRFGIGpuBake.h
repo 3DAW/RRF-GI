@@ -6,6 +6,7 @@
 #include "RRFGITypes.h"
 #include "RRFGISceneLights.h"
 #include "RHIGPUReadback.h"
+#include "Math/Float16Color.h"
 
 class UWorld;
 class AActor;
@@ -13,6 +14,7 @@ class AActor;
 inline constexpr uint32 RRFGIBakeMagicV1 = 0x31464752u;
 inline constexpr uint32 RRFGIBakeMagicV2 = 0x32464752u;
 inline constexpr uint32 RRFGIBakeMagicV3 = 0x33464752u;
+inline constexpr uint32 RRFGIBakeMagicV4 = 0x34464752u;
 inline constexpr int32 RRFGIBakeVoxelBytes = 20;
 inline constexpr int32 RRFGIBakeHeaderV1Bytes = 12;
 inline constexpr int32 RRFGIBakeHeaderV2Bytes = 36;
@@ -20,6 +22,7 @@ inline constexpr int32 RRFGIBakeStateFloats = 40;
 inline constexpr int32 RRFGIBakeStateBytes = RRFGIBakeStateFloats * 4;
 inline constexpr int32 RRFGIBakePathBytes = 256;
 inline constexpr int32 RRFGIBakeHeaderV3Bytes = RRFGIBakeHeaderV2Bytes + RRFGIBakeStateBytes + RRFGIBakePathBytes;
+inline constexpr int32 RRFGIBakeDenseHeaderBytes = RRFGIBakeHeaderV3Bytes + 8;
 
 inline void RRFGIPackStoredState(float Out[RRFGIBakeStateFloats], const FRRFGIStoredVolumeState& S)
 {
@@ -121,13 +124,33 @@ inline bool RRFGIParseBakeBlob(const TArray<uint8>& Blob, int32& OutDim, int32& 
 
 	uint32 Header[3] = { 0, 0, 0 };
 	FMemory::Memcpy(Header, Blob.GetData(), sizeof(Header));
-	if (Header[1] < 8 || Header[2] == 0)
+	if (Header[1] < 8)
 	{
 		return false;
 	}
 
 	OutDim = static_cast<int32>(Header[1]);
 	OutCount = static_cast<int32>(Header[2]);
+	if (Header[0] == RRFGIBakeMagicV4)
+	{
+		if (Blob.Num() < RRFGIBakeDenseHeaderBytes || OutCount <= 0)
+		{
+			return false;
+		}
+		float MinMax[6] = {};
+		FMemory::Memcpy(MinMax, Blob.GetData() + 12, sizeof(MinMax));
+		OutBounds = FBox(
+			FVector(MinMax[0], MinMax[1], MinMax[2]),
+			FVector(MinMax[3], MinMax[4], MinMax[5]));
+		OutHeaderBytes = RRFGIBakeDenseHeaderBytes;
+		uint32 PackedBytes = 0;
+		FMemory::Memcpy(&PackedBytes, Blob.GetData() + RRFGIBakeHeaderV3Bytes + 4, sizeof(PackedBytes));
+		return PackedBytes > 0 && Blob.Num() >= OutHeaderBytes + static_cast<int32>(PackedBytes);
+	}
+	if (OutCount == 0)
+	{
+		return false;
+	}
 	if (Header[0] == RRFGIBakeMagicV3)
 	{
 		if (Blob.Num() < RRFGIBakeHeaderV3Bytes)
@@ -188,9 +211,20 @@ inline bool RRFGIReadStoredState(const TArray<uint8>& Blob, FRRFGIStoredVolumeSt
 	return true;
 }
 
-inline void RRFGIWriteBakeHeader(uint8* Dest, int32 Dim, int32 Count, const FBox& Bounds, const FRRFGIStoredVolumeState* State = nullptr)
+inline bool RRFGIIsDenseBakeBlob(const TArray<uint8>& Blob)
 {
-	const uint32 Header[3] = { RRFGIBakeMagicV3, static_cast<uint32>(Dim), static_cast<uint32>(Count) };
+	if (Blob.Num() < 12)
+	{
+		return false;
+	}
+	uint32 Magic = 0;
+	FMemory::Memcpy(&Magic, Blob.GetData(), sizeof(Magic));
+	return Magic == RRFGIBakeMagicV4;
+}
+
+inline void RRFGIWriteBakeHeader(uint8* Dest, int32 Dim, int32 Count, const FBox& Bounds, const FRRFGIStoredVolumeState* State = nullptr, uint32 Magic = RRFGIBakeMagicV3)
+{
+	const uint32 Header[3] = { Magic, static_cast<uint32>(Dim), static_cast<uint32>(Count) };
 	FMemory::Memcpy(Dest, Header, sizeof(Header));
 	const float MinMax[6] = {
 		static_cast<float>(Bounds.Min.X), static_cast<float>(Bounds.Min.Y), static_cast<float>(Bounds.Min.Z),
@@ -226,6 +260,22 @@ inline void RRFGIEnsureV3Blob(TArray<uint8>& Blob, const FBox& Bounds, const FRR
 	}
 
 	const FBox UseBounds = Bounds.IsValid ? Bounds : OldBounds;
+	if (RRFGIIsDenseBakeBlob(Blob))
+	{
+		uint32 Sizes[2] = { 0, 0 };
+		FMemory::Memcpy(Sizes, Blob.GetData() + RRFGIBakeHeaderV3Bytes, sizeof(Sizes));
+		TArray<uint8> Payload;
+		Payload.Append(Blob.GetData() + RRFGIBakeDenseHeaderBytes, Blob.Num() - RRFGIBakeDenseHeaderBytes);
+		Blob.SetNumUninitialized(RRFGIBakeDenseHeaderBytes + Payload.Num());
+		RRFGIWriteBakeHeader(Blob.GetData(), Dim, Count, UseBounds, &State, RRFGIBakeMagicV4);
+		FMemory::Memcpy(Blob.GetData() + RRFGIBakeHeaderV3Bytes, Sizes, sizeof(Sizes));
+		if (Payload.Num() > 0)
+		{
+			FMemory::Memcpy(Blob.GetData() + RRFGIBakeDenseHeaderBytes, Payload.GetData(), Payload.Num());
+		}
+		return;
+	}
+
 	const int32 VoxelBytes = Count * RRFGIBakeVoxelBytes;
 	TArray<uint8> Voxels;
 	Voxels.Append(Blob.GetData() + HeaderBytes, VoxelBytes);
@@ -256,10 +306,34 @@ bool RRFGIReadbackGpuBake(
 	const FBox& WorldBounds,
 	TArray<uint8>& OutBlob);
 
+bool RRFGIReadbackDenseVolume(
+	FTextureRHIRef IrradianceRHI,
+	FTextureRHIRef VisibilityRHI,
+	int32 Dim,
+	TArray<FFloat16Color>& OutIrradiance,
+	TArray<FFloat16Color>& OutVisibility);
+
+bool RRFGIPackDenseBake(
+	const TArray<FFloat16Color>& Irradiance,
+	const TArray<FFloat16Color>& Visibility,
+	int32 Dim,
+	const FBox& WorldBounds,
+	const FRRFGIStoredVolumeState& State,
+	TArray<uint8>& OutBlob);
+
+bool RRFGIUnpackDenseBake(
+	const TArray<uint8>& Blob,
+	TArray<FFloat16Color>& OutIrradiance,
+	TArray<FFloat16Color>& OutVisibility,
+	int32& OutDim,
+	FBox& OutBounds);
+
 bool RRFGIRestoreGpuBake(
 	const TArray<uint8>& Blob,
 	FTextureRHIRef& OutIrradianceRHI,
 	FTextureRHIRef& OutVisibilityRHI);
+
+bool RRFGIAreGpuRestoreShadersReady();
 
 void RRFGIEnqueuePreviewReadback(
 	FTextureRHIRef IrradianceRHI,

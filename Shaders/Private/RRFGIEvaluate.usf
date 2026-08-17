@@ -232,10 +232,10 @@ float4 SampleVolumeAtSurface(float3 WorldPos, float3 OffsetDir)
 	float3 VoxelCm = VolumeWorldSize / max(VolumeDimensions, 1.0);
 	float Bias = max(max(VoxelCm.x, max(VoxelCm.y, VoxelCm.z)) * 0.95, 2.0);
 	float3 SamplePos = WorldPos + OffsetDir * Bias;
-	float3 UVW = (SamplePos - VolumeWorldMin) / VolumeWorldSize;
+	float3 UVW = (SamplePos - VolumeWorldMin) / max(VolumeWorldSize, 1.0);
 	if (any(UVW < 0.0) || any(UVW > 1.0))
 	{
-		UVW = saturate(UVW);
+		return float4(0, 0, 0, 0);
 	}
 	float4 VolumeSample = SampleVolumeSmooth(UVW, WorldPos, OffsetDir);
 	if (dot(VolumeSample.rgb, VolumeSample.rgb) > 1e-8 || VolumeSample.a > 1e-4)
@@ -276,17 +276,21 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 GeoN = Normal;
 	if (Zx > 0.0 && Zx < 1.0 && Zy > 0.0 && Zy < 1.0)
 	{
-		float3 Dx = ReconstructWorldPosition(uint2(Px + int2(1, 0)), Zx) - WorldPos;
-		float3 Dy = ReconstructWorldPosition(uint2(Px + int2(0, 1)), Zy) - WorldPos;
-		float3 Derived = cross(Dy, Dx);
-		if (dot(Derived, Derived) > 1e-8)
+		float ZJump = max(abs(Zx - DeviceZ), abs(Zy - DeviceZ));
+		if (ZJump < 0.002)
 		{
-			GeoN = normalize(Derived);
-			if (dot(GeoN, Normal) < 0.0)
+			float3 Dx = ReconstructWorldPosition(uint2(Px + int2(1, 0)), Zx) - WorldPos;
+			float3 Dy = ReconstructWorldPosition(uint2(Px + int2(0, 1)), Zy) - WorldPos;
+			float3 Derived = cross(Dy, Dx);
+			if (dot(Derived, Derived) > 1e-8)
 			{
-				GeoN = -GeoN;
+				GeoN = normalize(Derived);
+				if (dot(GeoN, Normal) < 0.0)
+				{
+					GeoN = -GeoN;
+				}
+				GeoN = normalize(lerp(Normal, GeoN, 0.55));
 			}
-			GeoN = normalize(lerp(Normal, GeoN, 0.85));
 		}
 	}
 
