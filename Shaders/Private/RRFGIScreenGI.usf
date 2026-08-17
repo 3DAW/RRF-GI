@@ -62,6 +62,10 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	{
 		return;
 	}
+	if (any(DispatchThreadId.xy < uint2(ViewRectMin)) || any((float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize >= 1.0))
+	{
+		return;
+	}
 
 	float2 TextureUV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
 	float4 Field = IndirectTexture.SampleLevel(PointClampSampler, TextureUV, 0);

@@ -136,6 +136,7 @@ private:
 	{
 		TRefCountPtr<IPooledRenderTarget> Texture;
 		FIntPoint Extent = FIntPoint::ZeroValue;
+		FIntRect ViewRect = FIntRect(0, 0, 0, 0);
 		uint64 WorldId = 0;
 		uint64 VolumePtr = 0;
 		FVector3f VolumeMin = FVector3f::ZeroVector;

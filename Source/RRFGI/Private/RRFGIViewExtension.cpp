@@ -582,7 +582,13 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	}
 
 	const FIntPoint Extent = SceneColor->Desc.Extent;
-	const FIntRect ViewRect = View.UnscaledViewRect;
+	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
+	FIntRect ViewRect = ViewInfo.ViewRect;
+	ViewRect.Clip(FIntRect(FIntPoint::ZeroValue, Extent));
+	if (ViewRect.Width() < 8 || ViewRect.Height() < 8)
+	{
+		return;
+	}
 	const FVector2f InvTextureSize(1.0f / FMath::Max(Extent.X, 1), 1.0f / FMath::Max(Extent.Y, 1));
 	const FVector2f ViewRectMin(static_cast<float>(ViewRect.Min.X), static_cast<float>(ViewRect.Min.Y));
 	const FVector2f InvViewSize(
@@ -857,6 +863,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		const bool bHistoryMatches =
 			History.Texture.IsValid()
 			&& History.Extent == Extent
+			&& History.ViewRect == ViewRect
 			&& History.WorldId == WorldId
 			&& History.VolumePtr == VolumePtr
 			&& History.VolumeMin.Equals(P.VolumeWorldMin, 1.0f)
@@ -876,11 +883,8 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->OutIndirect = GraphBuilder.CreateUAV(TemporallyFiltered);
 		Parameters->ClipToTranslatedWorld = ClipToTranslatedWorld;
-		{
-			const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
-			Parameters->PrevTranslatedWorldToClip = FMatrix44f(ViewInfo.PrevViewInfo.ViewMatrices.GetTranslatedViewProjectionMatrix());
-			Parameters->PrevPreViewTranslation = FVector3f(ViewInfo.PrevViewInfo.ViewMatrices.GetPreViewTranslation());
-		}
+		Parameters->PrevTranslatedWorldToClip = FMatrix44f(ViewInfo.PrevViewInfo.ViewMatrices.GetTranslatedViewProjectionMatrix());
+		Parameters->PrevPreViewTranslation = FVector3f(ViewInfo.PrevViewInfo.ViewMatrices.GetPreViewTranslation());
 		Parameters->PreViewTranslation = PreViewTranslation;
 		Parameters->InvTextureSize = InvTextureSize;
 		Parameters->ViewRectMin = ViewRectMin;
@@ -901,6 +905,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		FinalIndirect = TemporallyFiltered;
 		GraphBuilder.QueueTextureExtraction(TemporallyFiltered, &History.Texture);
 		History.Extent = Extent;
+		History.ViewRect = ViewRect;
 		History.WorldId = WorldId;
 		History.VolumePtr = VolumePtr;
 		History.VolumeMin = P.VolumeWorldMin;
