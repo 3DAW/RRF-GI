@@ -407,6 +407,7 @@ FString URRFGIVolumeComponent::MakeSidecarRelativePath() const
 {
 	const FString MapName = GetMapFolderName();
 	FString Id = BakeId.IsValid() ? BakeId.ToString(EGuidFormats::Digits) : TEXT("pending");
+#if WITH_EDITOR
 	if (!BakeId.IsValid())
 	{
 		if (const AActor* Owner = GetOwner())
@@ -414,6 +415,7 @@ FString URRFGIVolumeComponent::MakeSidecarRelativePath() const
 			Id = Owner->GetActorGuid().ToString(EGuidFormats::Digits);
 		}
 	}
+#endif
 	return FString::Printf(TEXT("Content/RRFGI/%s/%s.rrfgi"), *MapName, *Id);
 }
 
@@ -432,10 +434,12 @@ bool URRFGIVolumeComponent::SidecarPathBelongsHere(const FString& RelativePath) 
 	{
 		return true;
 	}
+#if WITH_EDITOR
 	if (const AActor* Owner = GetOwner())
 	{
 		return RelativePath.Contains(Owner->GetActorGuid().ToString(EGuidFormats::Digits));
 	}
+#endif
 	return false;
 }
 
@@ -455,6 +459,7 @@ FString URRFGIVolumeComponent::GetExternalBakePath() const
 	{
 		AddCandidate(StoredBakeRelativePath);
 	}
+#if WITH_EDITOR
 	if (const AActor* Owner = GetOwner())
 	{
 		const FString Guid = Owner->GetActorGuid().ToString(EGuidFormats::Digits);
@@ -466,6 +471,13 @@ FString URRFGIVolumeComponent::GetExternalBakePath() const
 			AddCandidate(FString::Printf(TEXT("Content/RRFGI/%s_%s.rrfgi"), *MapName, *BakeId.ToString(EGuidFormats::Digits)));
 		}
 	}
+#else
+	if (BakeId.IsValid())
+	{
+		const FString MapName = GetMapFolderName();
+		AddCandidate(FString::Printf(TEXT("Content/RRFGI/%s_%s.rrfgi"), *MapName, *BakeId.ToString(EGuidFormats::Digits)));
+	}
+#endif
 
 	for (const FString& Path : Candidates)
 	{
