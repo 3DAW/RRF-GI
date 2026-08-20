@@ -293,7 +293,7 @@ struct RRFGI_API FRRFGIBounceSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "3rd Bounce", ClampMin = "0.0", ClampMax = "2.0", UIMin = "0.0", UIMax = "2.0"))
 	float Third = 0.18f;
 
-	/** Keep direct sunlight. 1 = GI only fills shadows, sun stays visible. Live — no recapture. */
+	/** Keep direct sunlight / deferred lights. 1 = GI mostly fills shadows. Soft transition — avoids jagged sun-patch edges. Live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bounces", meta = (DisplayName = "Preserve Direct", ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0"))
 	float PreserveDirect = 0.82f;
 };

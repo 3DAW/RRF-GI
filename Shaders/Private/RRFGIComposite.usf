@@ -52,28 +52,33 @@ float3 SoftLightBlend(float3 Base, float3 Blend)
 	return float3(SoftLightChannel(Base.r, Blend.r), SoftLightChannel(Base.g, Blend.g), SoftLightChannel(Base.b, Blend.b));
 }
 
-// Depth-aware soften of hard deferred shadow edges in SceneColor.
-// Strong in the working range; only weakly reduced far away (stops ghost triples).
+// Soften hard deferred shadow *lighting* only. Never blur SceneColor RGB —
+// that smeared floor/wall textures around every shadow. Neighbors contribute
+// luminance; the center pixel keeps its chroma/albedo.
 float3 SoftenShadowEdges(float2 UV, float3 CenterColor, float CenterZ)
 {
-	float SoftAmt = saturate(ShadowSoftness / 20.0);
+	float SoftAmt = saturate(ShadowSoftness / 24.0);
 	if (SoftAmt < 0.02 || CenterZ <= 0.0 || CenterZ >= 1.0)
 	{
 		return CenterColor;
 	}
 
-	// UE reversed-Z: near ≈ 1, far ≈ 0. Keep most softness in-room; only taper far.
 	float NearWeight = saturate(CenterZ * 5.0);
-	SoftAmt *= lerp(0.45, 1.0, NearWeight);
-	float SoftPx = lerp(1.2, 7.5, SoftAmt);
-	float CenterLum = dot(CenterColor, float3(0.2126, 0.7152, 0.0722));
-	float3 Acc = CenterColor;
+	SoftAmt *= lerp(0.4, 1.0, NearWeight);
+	float SoftPx = lerp(1.0, 4.25, SoftAmt);
+	float CenterLum = max(dot(CenterColor, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+	float3 CenterAlbedo = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb);
+	float CenterAlbedoLum = max(dot(CenterAlbedo, float3(0.2126, 0.7152, 0.0722)), 0.05);
+	float CenterLight = CenterLum / CenterAlbedoLum;
+
+	float AccLight = CenterLight;
 	float WSum = 1.0;
+	float EdgeAcc = 0.0;
 
 	const float2 Offsets[12] = {
 		float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
 		float2(0.707, 0.707), float2(-0.707, 0.707), float2(0.707, -0.707), float2(-0.707, -0.707),
-		float2(1.5, 0), float2(-1.5, 0), float2(0, 1.5), float2(0, -1.5)
+		float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2)
 	};
 
 	[unroll]
@@ -85,21 +90,40 @@ float3 SoftenShadowEdges(float2 UV, float3 CenterColor, float CenterZ)
 		{
 			continue;
 		}
-		float Wz = exp(-abs(SampleZ - CenterZ) * lerp(1800.0, 4000.0, 1.0 - NearWeight));
-		if (Wz < 0.04)
+		float Wz = exp(-abs(SampleZ - CenterZ) * lerp(2200.0, 5000.0, 1.0 - NearWeight));
+		if (Wz < 0.05)
 		{
 			continue;
 		}
+
+		float3 SampleAlbedo = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, SampleUV, 0).rgb);
+		float SampleAlbedoLum = max(dot(SampleAlbedo, float3(0.2126, 0.7152, 0.0722)), 0.05);
+		// Skip material / texture edges so rug grain isn't treated as a shadow.
+		float AlbedoDiff = length(SampleAlbedo - CenterAlbedo);
+		if (AlbedoDiff > 0.12 || abs(SampleAlbedoLum - CenterAlbedoLum) / CenterAlbedoLum > 0.35)
+		{
+			continue;
+		}
+
 		float3 SampleColor = SceneColorTexture.SampleLevel(PointClampSampler, SampleUV, 0).rgb;
-		float SampleLum = dot(SampleColor, float3(0.2126, 0.7152, 0.0722));
-		float Edge = saturate(abs(SampleLum - CenterLum) * 2.2);
-		float W = Wz * lerp(0.2, 1.0, Edge);
-		Acc += SampleColor * W;
+		float SampleLum = max(dot(SampleColor, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+		float SampleLight = SampleLum / SampleAlbedoLum;
+		float W = Wz;
+		AccLight += SampleLight * W;
 		WSum += W;
+		EdgeAcc += abs(SampleLight - CenterLight) * W;
 	}
 
-	float3 SoftColor = Acc / max(WSum, 1e-4);
-	return lerp(CenterColor, SoftColor, SoftAmt);
+	float SoftLight = AccLight / max(WSum, 1e-4);
+	float Edge = saturate((EdgeAcc / max(WSum, 1e-4)) * 2.4);
+	float Mix = SoftAmt * Edge;
+	if (Mix < 0.02)
+	{
+		return CenterColor;
+	}
+
+	float OutLight = lerp(CenterLight, SoftLight, Mix);
+	return CenterColor * (OutLight / CenterLight);
 }
 
 void MainPS(
@@ -156,10 +180,12 @@ void MainPS(
 	float Contact = lerp(1.0, pow(saturate(AO), 1.35), saturate(ContactStrength));
 	float3 Direct = SceneColor * Contact;
 	float DirectLum = dot(max(SceneColor, 0.0), float3(0.2126, 0.7152, 0.0722));
-	// Volume bake already stores light response; SceneColor has deferred lights.
-	// Bias hard toward keeping Direct so post-bake interiors don't wash white.
-	float SunMask = saturate(DirectLum * lerp(0.9, 4.5, saturate(PreserveDirect)));
-	float Shadow = pow(saturate(1.0 - SunMask), 1.35);
+	// Preserve Direct: keep sun/deferred lighting, but use a *soft* mask.
+	// A hard threshold (old 4.5x + pow) stair-stepped with shadow-map edges.
+	float Preserve = saturate(PreserveDirect);
+	float Lit = saturate(DirectLum * lerp(0.85, 2.35, Preserve));
+	float SunMask = Lit * Lit * (3.0 - 2.0 * Lit); // smoothstep 0→1
+	float Shadow = saturate(1.0 - SunMask);
 	float Mid = Shadow * Shadow;
 	float Deep = Mid * Shadow;
 	float BounceWeight = saturate(Bounce1) * Shadow

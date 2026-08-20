@@ -54,7 +54,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime")
 	bool bRealtimeLightsEnabled = true;
 
-	/** Fake soft penumbra on hard deferred shadow edges (pixels). 0 = off, 8–20 = visible softness. Does not change Unreal light Source Radius. */
+	/** Fake soft penumbra on hard deferred shadow *lighting* only (does not blur textures). 0 = off. Does not change Unreal light Source Radius. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "40.0"))
 	float RealtimeLightSoftness = 8.0f;
 
