@@ -218,6 +218,15 @@ bool URRFGIVolumeComponent::HasSavedBake() const
 	return false;
 }
 
+void URRFGIVolumeComponent::RequestRealtimeLightRefresh()
+{
+	++RealtimeLightRefreshId;
+	if (RealtimeLightRefreshId == 0)
+	{
+		RealtimeLightRefreshId = 1;
+	}
+}
+
 bool URRFGIVolumeComponent::CanUploadGpu() const
 {
 	return RRFGICanUploadGpu();
@@ -1775,7 +1784,7 @@ void URRFGIVolumeComponent::UploadVolume_RenderThread(
 				Dims.Z,
 				PF_FloatRGBA);
 			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
+			Result->IrradianceRHI = RHICmdList.CreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
 				VisDebugName,
@@ -1784,13 +1793,13 @@ void URRFGIVolumeComponent::UploadVolume_RenderThread(
 				Dims.Z,
 				PF_FloatRGBA);
 			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
+			Result->VisibilityRHI = RHICmdList.CreateTexture(VisibilityDesc);
 
 			FUpdateTextureRegion3D Region(0, 0, 0, 0, 0, 0, Dims.X, Dims.Y, Dims.Z);
 			const uint32 RowPitch = Dims.X * sizeof(FFloat16Color);
 			const uint32 SlicePitch = RowPitch * Dims.Y;
-			RHIUpdateTexture3D(Result->IrradianceRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(IrradianceCopy.GetData()));
-			RHIUpdateTexture3D(Result->VisibilityRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(VisibilityCopy.GetData()));
+			RHICmdList.UpdateTexture3D(Result->IrradianceRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(IrradianceCopy.GetData()));
+			RHICmdList.UpdateTexture3D(Result->VisibilityRHI, 0, Region, RowPitch, SlicePitch, reinterpret_cast<const uint8*>(VisibilityCopy.GetData()));
 		});
 	FlushRenderingCommands();
 	IrradianceVolumeRHI = Result->IrradianceRHI;

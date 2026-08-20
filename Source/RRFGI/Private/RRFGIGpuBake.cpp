@@ -538,14 +538,14 @@ bool RRFGIRunGpuBake(
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
+			Result->IrradianceRHI = RHICmdList.CreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
 				VisDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
+			Result->VisibilityRHI = RHICmdList.CreateTexture(VisibilityDesc);
 
 			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, GpuIrrName));
 			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, GpuVisName));
@@ -1259,14 +1259,14 @@ bool RRFGIRestoreGpuBake(
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			IrradianceDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->IrradianceRHI = RHICreateTexture(IrradianceDesc);
+			Result->IrradianceRHI = RHICmdList.CreateTexture(IrradianceDesc);
 
 			FRHITextureCreateDesc VisibilityDesc = FRHITextureCreateDesc::Create3D(
 				VisDebugName,
 				Dim, Dim, Dim,
 				PF_FloatRGBA);
 			VisibilityDesc.AddFlags(ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
-			Result->VisibilityRHI = RHICreateTexture(VisibilityDesc);
+			Result->VisibilityRHI = RHICmdList.CreateTexture(VisibilityDesc);
 
 			FRDGTextureRef IrradianceRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->IrradianceRHI, RestoreIrrName));
 			FRDGTextureRef VisibilityRDG = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(Result->VisibilityRHI, RestoreVisName));

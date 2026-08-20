@@ -18,6 +18,7 @@ int2 TextureSize;
 float ContactRadius;
 float ContactFalloff;
 float AOContrast;
+float ContactSoftness;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 {
@@ -71,7 +72,11 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float WorldRadius = max(ContactRadius, 8.0);
+	float SoftAmt = saturate(ContactSoftness / 8.0);
+	// Keep soft contact through the room; only taper past ~12m to avoid far ghosting.
+	float DistFade = saturate(1.0 - (ViewDist - 1200.0) / 1800.0);
+	SoftAmt *= lerp(0.4, 1.0, DistFade);
+	float WorldRadius = max(ContactRadius, 8.0) * lerp(1.0, 1.45, SoftAmt);
 	float Noise = Hash12(float2(DispatchThreadId.xy) * 0.73);
 	float Cavity = 0.0;
 	float WeightSum = 0.0;
@@ -87,7 +92,10 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		for (int s = 1; s <= Steps; s++)
 		{
 			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(WorldRadius / 160.0));
-			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius)), int2(0, 0), TextureSize - 1);
+			PixelRadius *= lerp(1.0, 2.35, SoftAmt);
+			// Softness jitter spreads samples into a penumbra disc.
+			float Jitter = lerp(0.0, 0.55, SoftAmt) * (Hash12(float2(DispatchThreadId.xy) + float2(d, s) * 17.1) - 0.5);
+			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius * (1.0 + Jitter))), int2(0, 0), TextureSize - 1);
 			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
 			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
 			if (SampleZ <= 0.0 || SampleZ >= 1.0)
@@ -104,15 +112,16 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 
 			float PlaneDist = dot(VectorToSample, Normal);
-			if (abs(PlaneDist) < max(2.0, Distance * 0.1))
+			if (abs(PlaneDist) < max(2.0, Distance * lerp(0.1, 0.04, SoftAmt)))
 			{
 				continue;
 			}
 
 			float3 SampleDir = VectorToSample / Distance;
-			float Horizon = saturate(dot(Normal, SampleDir) - 0.04);
+			float Horizon = saturate(dot(Normal, SampleDir) - lerp(0.04, 0.01, SoftAmt));
 			float Soft = saturate(1.0 - Distance / WorldRadius);
-			Soft = pow(Soft, max(ContactFalloff, 0.25));
+			float FalloffExp = lerp(max(ContactFalloff, 0.25), 0.45, SoftAmt);
+			Soft = pow(Soft, FalloffExp);
 			Cavity += Horizon * Soft;
 			WeightSum += Soft;
 		}
@@ -121,11 +130,42 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float ScreenAO = 1.0;
 	if (WeightSum > 1e-4)
 	{
-		ScreenAO = saturate(1.0 - (Cavity / WeightSum) * 1.15);
+		ScreenAO = saturate(1.0 - (Cavity / WeightSum) * lerp(1.15, 0.95, SoftAmt));
 	}
-	ScreenAO = pow(ScreenAO, max(AOContrast, 0.5));
+	float ContrastExp = lerp(max(AOContrast, 0.5), 1.0, SoftAmt * 0.75);
+	ScreenAO = pow(ScreenAO, ContrastExp);
 	ScreenAO = lerp(1.0, ScreenAO, CloseFade);
-	ScreenAO = lerp(ScreenAO, 1.0, 0.08);
+	ScreenAO = lerp(ScreenAO, 1.0, lerp(0.08, 0.02, SoftAmt));
+
+	// Extra screen-space AO blur for soft penumbra (depth-aware).
+	if (SoftAmt > 0.05)
+	{
+		float SoftPx = lerp(0.75, 5.0, SoftAmt);
+		float Acc = ScreenAO;
+		float WSum = 1.0;
+		const int2 Offsets[8] = {
+			int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+			int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+		};
+		[unroll]
+		for (int t = 0; t < 8; t++)
+		{
+			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + Offsets[t] * int(round(SoftPx)), int2(0, 0), TextureSize - 1);
+			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
+			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0)
+			{
+				continue;
+			}
+			float Wz = exp(-abs(SampleZ - DeviceZ) * 2500.0);
+			float NeighborAO = IndirectTexture.SampleLevel(PointClampSampler, SampleUV, 0).a;
+			// Blend toward a mild average so edges lose hardness.
+			float Tap = lerp(ScreenAO, NeighborAO, 0.35);
+			Acc += Tap * Wz;
+			WSum += Wz;
+		}
+		ScreenAO = Acc / max(WSum, 1e-4);
+	}
 
 	float CombinedAO = ScreenAO;
 	float3 Result = max(Indirect.rgb, 0.0);

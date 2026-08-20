@@ -53,12 +53,21 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
+	// Screen-border pixels ghost badly under camera motion — prefer current.
+	float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
+	float Border = min(min(ViewportUV.x, ViewportUV.y), min(1.0 - ViewportUV.x, 1.0 - ViewportUV.y));
+	if (Border < 0.04)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
 	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
 	float2 HistoryUV = UV;
 	float MotionPx = 0.0;
+	float CameraShift = length(PreViewTranslation - PrevPreViewTranslation);
 	if (DeviceZ > 0.0 && DeviceZ < 1.0)
 	{
-		float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
 		float3 WorldPos = ReconstructWorldPosition(ViewportUV, DeviceZ);
 		float4 PrevClip = mul(float4(WorldPos + PrevPreViewTranslation, 1.0), PrevTranslatedWorldToClip);
 		if (PrevClip.w > 1e-4)
@@ -69,14 +78,30 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 80.0)
+	// Hard reject: disocclusion, big camera move, or history leaves the view.
+	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 18.0 || CameraShift > 8.0)
 	{
 		OutIndirect[DispatchThreadId.xy] = Current;
 		return;
 	}
 
-	float4 History = HistoryIndirect.SampleLevel(LinearClampSampler, HistoryUV, 0);
+	float2 HistoryViewport = (HistoryUV / max(InvTextureSize, 1e-6) - ViewRectMin) * InvViewSize;
+	float HistoryBorder = min(min(HistoryViewport.x, HistoryViewport.y), min(1.0 - HistoryViewport.x, 1.0 - HistoryViewport.y));
+	if (HistoryBorder < 0.03)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float4 History = HistoryIndirect.SampleLevel(PointClampSampler, HistoryUV, 0);
 	if (!all(isfinite(History.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float HistoryZ = SceneDepthTexture.SampleLevel(PointClampSampler, HistoryUV, 0).r;
+	if (HistoryZ <= 0.0 || HistoryZ >= 1.0 || abs(HistoryZ - DeviceZ) > 0.004)
 	{
 		OutIndirect[DispatchThreadId.xy] = Current;
 		return;
@@ -98,12 +123,14 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	float Lum = dot(Current.rgb, float3(0.2126, 0.7152, 0.0722));
-	float Pad = lerp(0.08, 0.012, saturate(Lum * 8.0));
+	float Pad = lerp(0.04, 0.008, saturate(Lum * 8.0));
 	float3 HistoryRGB = clamp(History.rgb, MinC - Pad, MaxC + Pad);
-	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.35, 1.2, saturate(Lum * 4.0)));
-	float AOReject = saturate(abs(History.a - Current.a) * 1.5);
-	float MotionReject = saturate((MotionPx - 12.0) / 36.0);
-	float Alpha = max(TemporalAlpha * lerp(0.45, 1.0, saturate(Lum * 6.0)), max(ColorReject * 0.12, max(AOReject * 0.08, MotionReject)));
+	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.55, 1.6, saturate(Lum * 4.0)));
+	float AOReject = saturate(abs(History.a - Current.a) * 2.2);
+	float MotionReject = saturate((MotionPx - 2.0) / 10.0);
+	float CameraReject = saturate(CameraShift / 4.0);
+	// Bias strongly toward current so camera pans don't leave edge trails.
+	float Alpha = max(max(TemporalAlpha, 0.35), max(ColorReject * 0.25, max(AOReject * 0.2, max(MotionReject, CameraReject))));
 	Alpha = saturate(Alpha);
 	float AO = lerp(History.a, Current.a, Alpha);
 	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));

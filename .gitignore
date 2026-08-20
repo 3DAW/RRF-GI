@@ -1,4 +1,6 @@
 # Unreal
+FabBuildTest/
+Upload/
 Binaries/
 Intermediate/
 Saved/
@@ -31,3 +33,17 @@ Desktop.ini
 .env
 *.pem
 *.key
+
+# Unity
+Unity/RRFGI/Library/
+Unity/RRFGI/Temp/
+Unity/RRFGI/Obj/
+Unity/RRFGI/obj/
+Unity/RRFGI/Logs/
+Unity/RRFGI/UserSettings/
+Unity/RRFGI/MemoryCaptures/
+Unity/RRFGI/*.csproj
+Unity/RRFGI/*.unityproj
+Unity/RRFGI/*.sln
+Unity/*.log
+Unity/create_project.log

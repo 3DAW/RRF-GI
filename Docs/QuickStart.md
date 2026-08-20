@@ -1,6 +1,8 @@
 # RRF-GI Quick Start
 
-**Radiance Response Field Global Illumination** — GPU-baked indirect lighting for Unreal Engine 5.6, deferred renderer, Windows 64-bit.
+**Radiance Response Field Global Illumination** — GPU-baked indirect lighting for Unreal Engine 5.8, deferred renderer, Windows 64-bit.
+
+For the full feature list, project settings, bake options, packaging, and troubleshooting, see [UserGuide.md](UserGuide.md).
 
 ---
 
@@ -8,7 +10,7 @@
 
 | Item | Minimum |
 |---|---|
-| Unreal Engine | 5.6 |
+| Unreal Engine | 5.8 |
 | Platform | Windows 64-bit |
 | Renderer | Deferred (GBuffer) |
 | Shader Model | SM5 / compute |
@@ -21,7 +23,7 @@
 ### From Fab
 
 1. Purchase and install the plugin from Fab.
-2. Open your project in UE 5.6.
+2. Open your project in UE 5.8.
 3. Go to **Edit → Plugins**, search for **RRF-GI**, enable it, and restart the editor.
 
 ### From ZIP / source
@@ -104,7 +106,7 @@ r.RRFGI.Visualize     0    0=lit  1=GI only  2=contact AO  3=heatmap  4=corners 
 |---|---|---|
 | Interior stays dark after bake | Lumen is also disabled but RRF-GI not yet stored | Click **Store GI**, save the level |
 | Bake runs but viewport doesn't update | Shader compilation still in progress | Wait for the shader compiler to finish (bottom-right indicator) |
-| Plugin won't enable | Engine version mismatch | Confirm your project targets UE 5.6 |
+| Plugin won't enable | Engine version mismatch | Confirm your project targets UE 5.8 |
 | Compile error on project open | Missing build tools | Install Visual Studio 2022 with the **Game development with C++** workload |
 
 ---

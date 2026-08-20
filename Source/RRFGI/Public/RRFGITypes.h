@@ -257,6 +257,10 @@ struct RRFGI_API FRRFGIContactSettings
 	/** Contrast of the crease. Higher = darker, tighter contact. Live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Contrast", ClampMin = "0.5", ClampMax = "3.0", UIMin = "0.5", UIMax = "3.0"))
 	float Contrast = 1.5f;
+
+	/** Softens contact AO edges. 0 = hard creases, 8 = wide soft penumbra. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Contact", meta = (DisplayName = "Softness", ClampMin = "0.0", ClampMax = "8.0", UIMin = "0.0", UIMax = "8.0"))
+	float Softness = 3.0f;
 };
 
 UENUM(BlueprintType)

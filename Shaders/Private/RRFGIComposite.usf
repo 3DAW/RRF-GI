@@ -4,6 +4,7 @@
 
 Texture2D SceneColorTexture;
 Texture2D SceneBaseColorTexture;
+Texture2D SceneDepthTexture;
 Texture2D IndirectTexture;
 SamplerState PointClampSampler;
 float Intensity;
@@ -14,6 +15,8 @@ float Bounce1;
 float Bounce2;
 float Bounce3;
 float PreserveDirect;
+float ShadowSoftness;
+float2 InvTextureSize;
 uint CompositeMode;
 
 float3 Heatmap(float T)
@@ -49,13 +52,65 @@ float3 SoftLightBlend(float3 Base, float3 Blend)
 	return float3(SoftLightChannel(Base.r, Blend.r), SoftLightChannel(Base.g, Blend.g), SoftLightChannel(Base.b, Blend.b));
 }
 
+// Depth-aware soften of hard deferred shadow edges in SceneColor.
+// Strong in the working range; only weakly reduced far away (stops ghost triples).
+float3 SoftenShadowEdges(float2 UV, float3 CenterColor, float CenterZ)
+{
+	float SoftAmt = saturate(ShadowSoftness / 20.0);
+	if (SoftAmt < 0.02 || CenterZ <= 0.0 || CenterZ >= 1.0)
+	{
+		return CenterColor;
+	}
+
+	// UE reversed-Z: near ≈ 1, far ≈ 0. Keep most softness in-room; only taper far.
+	float NearWeight = saturate(CenterZ * 5.0);
+	SoftAmt *= lerp(0.45, 1.0, NearWeight);
+	float SoftPx = lerp(1.2, 7.5, SoftAmt);
+	float CenterLum = dot(CenterColor, float3(0.2126, 0.7152, 0.0722));
+	float3 Acc = CenterColor;
+	float WSum = 1.0;
+
+	const float2 Offsets[12] = {
+		float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+		float2(0.707, 0.707), float2(-0.707, 0.707), float2(0.707, -0.707), float2(-0.707, -0.707),
+		float2(1.5, 0), float2(-1.5, 0), float2(0, 1.5), float2(0, -1.5)
+	};
+
+	[unroll]
+	for (int t = 0; t < 12; t++)
+	{
+		float2 SampleUV = UV + Offsets[t] * SoftPx * InvTextureSize;
+		float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+		if (SampleZ <= 0.0 || SampleZ >= 1.0)
+		{
+			continue;
+		}
+		float Wz = exp(-abs(SampleZ - CenterZ) * lerp(1800.0, 4000.0, 1.0 - NearWeight));
+		if (Wz < 0.04)
+		{
+			continue;
+		}
+		float3 SampleColor = SceneColorTexture.SampleLevel(PointClampSampler, SampleUV, 0).rgb;
+		float SampleLum = dot(SampleColor, float3(0.2126, 0.7152, 0.0722));
+		float Edge = saturate(abs(SampleLum - CenterLum) * 2.2);
+		float W = Wz * lerp(0.2, 1.0, Edge);
+		Acc += SampleColor * W;
+		WSum += W;
+	}
+
+	float3 SoftColor = Acc / max(WSum, 1e-4);
+	return lerp(CenterColor, SoftColor, SoftAmt);
+}
+
 void MainPS(
 	in noperspective float4 UVAndScreenPos : TEXCOORD0,
 	in float4 SvPosition : SV_POSITION,
 	out float4 OutColor : SV_Target0)
 {
 	float2 UV = UVAndScreenPos.xy;
-	float3 SceneColor = SceneColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	float3 SceneColorRaw = SceneColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
+	float3 SceneColor = SoftenShadowEdges(UV, SceneColorRaw, DeviceZ);
 	float3 BaseColor = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb);
 	float4 Packed = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
 	float3 Indirect = max(Packed.rgb, 0.0) * max(Intensity, 0.0);
@@ -98,18 +153,21 @@ void MainPS(
 		return;
 	}
 
-	float Contact = lerp(1.0, AO, saturate(ContactStrength));
+	float Contact = lerp(1.0, pow(saturate(AO), 1.35), saturate(ContactStrength));
 	float3 Direct = SceneColor * Contact;
 	float DirectLum = dot(max(SceneColor, 0.0), float3(0.2126, 0.7152, 0.0722));
 	float SunMask = saturate(DirectLum * lerp(0.35, 2.4, saturate(PreserveDirect)));
 	float Shadow = saturate(1.0 - SunMask);
 	float Mid = Shadow * Shadow;
 	float Deep = Mid * Shadow;
+	// Volume irradiance includes baked light response. SceneColor already has
+	// deferred direct lights. Prefer bounce in shadowed/creased regions so we
+	// restore contrast instead of washing lit white walls.
 	float BounceWeight = saturate(Bounce1) * Shadow
 		+ saturate(Bounce2) * Mid
 		+ saturate(Bounce3) * Deep;
 	float3 Albedo = BaseColor;
-	float3 GiColor = clamp(Indirect, 0.0, 4.0) * Albedo * BounceWeight;
+	float3 GiColor = clamp(Indirect, 0.0, 2.5) * Albedo * BounceWeight;
 	float3 Result = Direct;
 
 	if (CompositeMode == 1)

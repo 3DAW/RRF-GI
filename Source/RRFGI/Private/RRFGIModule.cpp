@@ -44,13 +44,13 @@ void FRRFGIModule::StartupModule()
 	}
 	else
 	{
-		FCoreDelegates::OnPostEngineInit.AddRaw(this, &FRRFGIModule::RegisterViewExtension);
+		FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FRRFGIModule::RegisterViewExtension);
 	}
 }
 
 void FRRFGIModule::ShutdownModule()
 {
-	FCoreDelegates::OnPostEngineInit.RemoveAll(this);
+	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
 	ViewExtension.Reset();
 }
 

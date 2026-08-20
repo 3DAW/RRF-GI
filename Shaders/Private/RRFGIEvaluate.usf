@@ -27,6 +27,8 @@ float2 InvViewSize;
 int2 TextureSize;
 uint bHasVolume;
 uint LightCount;
+uint bRealtimeLightsEnabled;
+float RealtimeLightSoftness;
 float FilterStrength;
 Texture2D AmbientHDRI;
 SamplerState AmbientSampler;
@@ -227,6 +229,40 @@ float LightAttenuation(float3 WorldPos, uint Index, out float3 L)
 	return Atten;
 }
 
+// Soft shadow: average attenuation over a disc of radius ShadowBlurRadius around
+// WorldPos, using 4 rotated Poisson taps + centre. Tangent basis built from Normal.
+// This fakes a large area light / penumbra at almost zero extra cost.
+float LightAttenuationSoft(float3 WorldPos, float3 Normal, uint Index, out float3 L, float ShadowBlurRadius)
+{
+	float CentreAtten = LightAttenuation(WorldPos, Index, L);
+	if (ShadowBlurRadius < 1.0)
+	{
+		return CentreAtten;
+	}
+
+	// Build an orthonormal tangent frame from the surface normal.
+	float3 Tang = abs(Normal.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0);
+	float3 Bitan = normalize(cross(Normal, Tang));
+	Tang = cross(Bitan, Normal);
+
+	// 4 Poisson-disc taps on the surface plane.
+	float2 Taps[4];
+	Taps[0] = float2( 0.707,  0.000);
+	Taps[1] = float2(-0.707,  0.000);
+	Taps[2] = float2( 0.000,  0.707);
+	Taps[3] = float2( 0.000, -0.707);
+
+	float AccAtten = CentreAtten;
+	float3 Ldummy;
+	[unroll]
+	for (int t = 0; t < 4; t++)
+	{
+		float3 OffsetPos = WorldPos + (Tang * Taps[t].x + Bitan * Taps[t].y) * ShadowBlurRadius;
+		AccAtten += LightAttenuation(OffsetPos, Index, Ldummy);
+	}
+	return AccAtten * 0.2; // average of 5 samples
+}
+
 float4 SampleVolumeAtSurface(float3 WorldPos, float3 OffsetDir)
 {
 	float3 VoxelCm = VolumeWorldSize / max(VolumeDimensions, 1.0);
@@ -307,6 +343,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float3 Indirect = 0;
 	float AO = 1.0;
+	bool bUsedFallbackLights = false;
 
 	if (bHasVolume > 0)
 	{
@@ -324,6 +361,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 		else
 		{
+			bUsedFallbackLights = true;
 			[unroll]
 			for (int k = 0; k < 16; k++)
 			{
@@ -334,7 +372,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			for (uint i = 0; i < LightCount; i++)
 			{
 				float3 L;
-				float Atten = LightAttenuation(WorldPos, i, L);
+				float Atten = LightAttenuationSoft(WorldPos, Normal, i, L, RealtimeLightSoftness);
 				float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
 				Indirect += LightColorSpot[i].rgb * Atten * Wrap;
 			}
@@ -342,6 +380,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	else
 	{
+		bUsedFallbackLights = true;
 		[unroll]
 		for (int k = 0; k < 16; k++)
 		{
@@ -352,13 +391,18 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		for (uint i = 0; i < LightCount; i++)
 		{
 			float3 L;
-			float Atten = LightAttenuation(WorldPos, i, L);
+			float Atten = LightAttenuationSoft(WorldPos, Normal, i, L, RealtimeLightSoftness);
 			float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
 			Indirect += LightColorSpot[i].rgb * Atten * Wrap;
 		}
 	}
 
-	Indirect = clamp(Indirect, 0.0, 16.0);
+	// When a baked volume is present, do not add LightColorSpot again.
+	// Deferred SceneColor already contains live lights; the volume already
+	// stores baked response. Re-adding them washed interiors white.
+	// CPU RealtimeLightRefreshId invalidates temporal history when lights change.
+
+	Indirect = clamp(Indirect, 0.0, 8.0);
 	if (bAmbientEnable > 0 && AmbientIntensity > 1e-6)
 	{
 		float3 Ambient = ColorCorrectAmbient(bHasAmbientHDRI > 0 ? SampleAmbientHDRI(Normal) : 1.0);

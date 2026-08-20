@@ -1,18 +1,22 @@
 # RRF-GI
 
-Radiance Response Field global illumination for **Unreal Engine 5.6** (Windows 64-bit, deferred renderer).
+Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
 
-This is a **code-only** plugin. Enabling it does not add maps, meshes, or files under the project's `Content/` folder. Example maps, if any, are a separate download.
+This is a **code-only** plugin. Enabling it does not add maps, meshes, or files under the project's `Content/` folder.
 
 RRF-GI bakes a lighting-response volume on the GPU, stores that volume on the volume actor in the level, and evaluates it at runtime against GBuffer and scene lights. It does not use hardware RT cores, Lumen, neural networks, or per-pixel path tracing.
 
+**Full documentation:** [Docs/UserGuide.md](Docs/UserGuide.md)
+
 ## Install
 
-**Project plugin**
+**Project plugin (source)**
 
 1. Copy the folder that contains `RRFGI.uplugin` to `YourProject/Plugins/RRFGI/`.
-2. Generate project files and compile with Unreal Engine **5.6**.
+2. Generate project files and compile with Unreal Engine **5.8**.
 3. Enable **RRF-GI** in **Edit → Plugins** and restart if asked.
+
+Unreal regenerates `Binaries/` and `Intermediate/` when you compile. Those folders are not part of the product.
 
 **Fab**
 
@@ -52,11 +56,11 @@ If Lumen is also disabled in the project (`r.Lumen.DiffuseIndirect.Allow=0`), in
 
 ## Requirements
 
-- Unreal Engine 5.6
+- Unreal Engine 5.8
 - Windows 64-bit
 - Deferred renderer (GBuffer)
 - Shader Model 5 compute
 
 ## License
 
-Copyright 2026 3DAW. All Rights Reserved. See `LICENSE`.
+Copyright 2026 3DAW. All Rights Reserved. Distributed on Fab under the Fab / Unreal Engine Marketplace EULA.

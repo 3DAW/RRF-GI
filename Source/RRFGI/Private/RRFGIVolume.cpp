@@ -210,6 +210,10 @@ void ARRFGIVolume::CaptureFallbackField()
 		ResponseField->Modify();
 	}
 	ResponseField->CaptureFallbackField(Box, BakeSettings, PreviewSettings);
+	if (ResponseField->HasGpuData() && bRefreshRealtimeLightsAfterBake)
+	{
+		ResponseField->RequestRealtimeLightRefresh();
+	}
 
 	const FIntVector Dims = ResponseField->GetResolution();
 	UE_LOG(LogRRFGI, Display, TEXT("RRF-GI captured fallback field %dx%dx%d on %s"), Dims.X, Dims.Y, Dims.Z, *GetName());
@@ -217,6 +221,21 @@ void ARRFGIVolume::CaptureFallbackField()
 	{
 		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Green,
 			FString::Printf(TEXT("RRF-GI captured %dx%dx%d. Save the level (or Store GI) so it survives reopen."), Dims.X, Dims.Y, Dims.Z));
+	}
+}
+
+void ARRFGIVolume::RefreshRealtimeLights()
+{
+	if (!ResponseField)
+	{
+		return;
+	}
+
+	ResponseField->RequestRealtimeLightRefresh();
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 2, 4.0f, FColor::Green,
+			TEXT("RRF-GI: realtime lights will refresh on the next frame."));
 	}
 }
 

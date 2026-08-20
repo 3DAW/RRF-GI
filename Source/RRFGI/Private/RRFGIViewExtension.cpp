@@ -233,11 +233,15 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	VolumeIrradiance.SafeRelease();
 	VolumeVisibility.SafeRelease();
 	FilterStrength = 0.7f;
+	RealtimeLightSoftness = 8.0f;
+	ContactSoftness = 3.0f;
 	Bounce1 = 0.45f;
 	Bounce2 = 0.32f;
 	Bounce3 = 0.18f;
 	PreserveDirect = 0.82f;
 	CompositeMode = 0;
+	bRealtimeLightsEnabled = true;
+	RealtimeLightRefreshId = 0;
 	bAmbientEnable = false;
 	bHasAmbientHDRI = 0;
 	AmbientHDRI.SafeRelease();
@@ -289,11 +293,18 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 					static_cast<float>(FMath::Max(Dims.Y, 1)),
 					static_cast<float>(FMath::Max(Dims.Z, 1)));
 				FilterStrength = FMath::Clamp(Volume->FilterStrength, 0.0f, 1.0f);
+				RealtimeLightSoftness = FMath::Clamp(Volume->RealtimeLightSoftness, 0.0f, 40.0f);
 				Bounce1 = FMath::Clamp(Volume->Bounce.First, 0.0f, 2.0f);
 				Bounce2 = FMath::Clamp(Volume->Bounce.Second, 0.0f, 2.0f);
 				Bounce3 = FMath::Clamp(Volume->Bounce.Third, 0.0f, 2.0f);
 				PreserveDirect = FMath::Clamp(Volume->Bounce.PreserveDirect, 0.0f, 1.0f);
 				CompositeMode = static_cast<uint32>(Volume->Bounce.Blend);
+				bRealtimeLightsEnabled = Volume->bRealtimeLightsEnabled;
+				RealtimeLightRefreshId = Volume->ResponseField->GetRealtimeLightRefreshId();
+				if (bRealtimeLightsEnabled)
+				{
+					RealtimeLightRefreshId = HashCombine(RealtimeLightRefreshId, SceneLightHash);
+				}
 				if (DebugMode == 0)
 				{
 					Intensity *= Volume->IntensityScale;
@@ -308,6 +319,7 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 			ContactRadius = FMath::Clamp(AmbientVolume->Contact.RadiusCm, 8.0f, 250.0f);
 			ContactFalloff = FMath::Clamp(AmbientVolume->Contact.Falloff, 0.25f, 4.0f);
 			AOContrast = FMath::Clamp(AmbientVolume->Contact.Contrast, 0.5f, 3.0f);
+			ContactSoftness = FMath::Clamp(AmbientVolume->Contact.Softness, 0.0f, 8.0f);
 		}
 
 		if (AmbientVolume && AmbientVolume->Ambient.bEnable)
@@ -372,11 +384,13 @@ FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() con
 	FMemory::Memcpy(P.LightColorSpot, LightColorSpot, sizeof(LightColorSpot));
 	FMemory::Memcpy(P.LightDirType, LightDirType, sizeof(LightDirType));
 	P.SceneLightCount = SceneLightCount;
+	P.RealtimeLightRefreshId = RealtimeLightRefreshId;
 	P.Intensity = Intensity;
 	P.ContactRadius = ContactRadius;
 	P.ContactFalloff = ContactFalloff;
 	P.AOContrast = AOContrast;
 	P.ContactStrength = ContactStrength;
+	P.ContactSoftness = ContactSoftness;
 	P.bDenoise = bDenoise;
 	P.DenoiseIterations = DenoiseIterations;
 	P.DenoiseMethod = DenoiseMethod;
@@ -393,11 +407,13 @@ FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() con
 	P.ScreenSpaceGIStrength = ScreenSpaceGIStrength;
 	P.ScreenSpaceGIDistance = ScreenSpaceGIDistance;
 	P.FilterStrength = FilterStrength;
+	P.RealtimeLightSoftness = RealtimeLightSoftness;
 	P.Bounce1 = Bounce1;
 	P.Bounce2 = Bounce2;
 	P.Bounce3 = Bounce3;
 	P.PreserveDirect = PreserveDirect;
 	P.CompositeMode = CompositeMode;
+	P.bRealtimeLightsEnabled = bRealtimeLightsEnabled;
 	P.DebugMode = DebugMode;
 	P.bAmbientEnable = bAmbientEnable;
 	P.bHasAmbientHDRI = bHasAmbientHDRI;
@@ -526,11 +542,15 @@ void FRRFGIViewExtension::GatherSceneLights(const FSceneView& View)
 
 	FRRFGIPackedLight Packed[16];
 	SceneLightCount = static_cast<uint32>(RRFGIGatherSceneLights(World, Packed, MaxLights, BounceScale));
+	SceneLightHash = HashCombine(GetTypeHash(SceneLightCount), GetTypeHash(BounceScale));
 	for (uint32 i = 0; i < SceneLightCount; ++i)
 	{
 		LightPosRadius[i] = Packed[i].PosRadius;
 		LightColorSpot[i] = Packed[i].ColorSpot;
 		LightDirType[i] = Packed[i].DirType;
+		SceneLightHash = HashCombine(SceneLightHash, GetTypeHash(Packed[i].PosRadius));
+		SceneLightHash = HashCombine(SceneLightHash, GetTypeHash(Packed[i].ColorSpot));
+		SceneLightHash = HashCombine(SceneLightHash, GetTypeHash(Packed[i].DirType));
 	}
 }
 
@@ -594,7 +614,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 	const FVector2f InvViewSize(
 		1.0f / static_cast<float>(FMath::Max(ViewRect.Width(), 1)),
 		1.0f / static_cast<float>(FMath::Max(ViewRect.Height(), 1)));
-	const FMatrix44f ClipToTranslatedWorld(View.ViewMatrices.GetInvTranslatedViewProjectionMatrix());
+	const FMatrix44f ClipToTranslatedWorld(View.ViewMatrices.GetClipToTranslatedWorld());
 	const FVector3f PreViewTranslation(View.ViewMatrices.GetPreViewTranslation());
 
 	const FRDGTextureDesc IndirectDesc = FRDGTextureDesc::Create2D(
@@ -664,6 +684,8 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->TextureSize = Extent;
 		Parameters->bHasVolume = P.bHasVolume ? 1u : 0u;
 		Parameters->LightCount = P.SceneLightCount;
+		Parameters->bRealtimeLightsEnabled = P.bRealtimeLightsEnabled ? 1u : 0u;
+		Parameters->RealtimeLightSoftness = P.RealtimeLightSoftness;
 		Parameters->FilterStrength = P.FilterStrength;
 		if (P.bHasAmbientHDRI && P.AmbientHDRI.IsValid())
 		{
@@ -716,7 +738,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->OutIndirect = GraphBuilder.CreateUAV(ScreenMixed);
 		Parameters->ClipToTranslatedWorld = ClipToTranslatedWorld;
-		Parameters->TranslatedWorldToClip = FMatrix44f(View.ViewMatrices.GetTranslatedViewProjectionMatrix());
+		Parameters->TranslatedWorldToClip = FMatrix44f(View.ViewMatrices.GetTranslatedWorldToClip());
 		Parameters->PreViewTranslation = PreViewTranslation;
 		Parameters->CameraWorldPos = FVector3f(View.ViewMatrices.GetViewOrigin());
 		Parameters->InvTextureSize = InvTextureSize;
@@ -756,6 +778,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->ContactRadius = P.ContactRadius;
 		Parameters->ContactFalloff = P.ContactFalloff;
 		Parameters->AOContrast = P.AOContrast;
+		Parameters->ContactSoftness = P.ContactSoftness;
 
 		TShaderMapRef<FRRFGIContactCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -866,6 +889,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 			&& History.ViewRect == ViewRect
 			&& History.WorldId == WorldId
 			&& History.VolumePtr == VolumePtr
+			&& History.RealtimeLightRefreshId == P.RealtimeLightRefreshId
 			&& History.VolumeMin.Equals(P.VolumeWorldMin, 1.0f)
 			&& History.VolumeSize.Equals(P.VolumeWorldSize, 1.0f);
 
@@ -883,7 +907,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->OutIndirect = GraphBuilder.CreateUAV(TemporallyFiltered);
 		Parameters->ClipToTranslatedWorld = ClipToTranslatedWorld;
-		Parameters->PrevTranslatedWorldToClip = FMatrix44f(ViewInfo.PrevViewInfo.ViewMatrices.GetTranslatedViewProjectionMatrix());
+		Parameters->PrevTranslatedWorldToClip = FMatrix44f(ViewInfo.PrevViewInfo.ViewMatrices.GetTranslatedWorldToClip());
 		Parameters->PrevPreViewTranslation = FVector3f(ViewInfo.PrevViewInfo.ViewMatrices.GetPreViewTranslation());
 		Parameters->PreViewTranslation = PreViewTranslation;
 		Parameters->InvTextureSize = InvTextureSize;
@@ -908,6 +932,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		History.ViewRect = ViewRect;
 		History.WorldId = WorldId;
 		History.VolumePtr = VolumePtr;
+		History.RealtimeLightRefreshId = P.RealtimeLightRefreshId;
 		History.VolumeMin = P.VolumeWorldMin;
 		History.VolumeSize = P.VolumeWorldSize;
 	}
@@ -919,6 +944,7 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		FRRFGICompositePS::FParameters* Parameters = GraphBuilder.AllocParameters<FRRFGICompositePS::FParameters>();
 		Parameters->SceneColorTexture = SceneColorCopy;
 		Parameters->SceneBaseColorTexture = GBufferC;
+		Parameters->SceneDepthTexture = SceneDepth;
 		Parameters->IndirectTexture = FinalIndirect;
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->Intensity = P.DebugMode != 0 ? 1.0f : P.Intensity;
@@ -927,6 +953,8 @@ void FRRFGIViewExtension::PrePostProcessPass_RenderThread(
 		Parameters->Bounce2 = P.Bounce2;
 		Parameters->Bounce3 = P.Bounce3;
 		Parameters->PreserveDirect = P.PreserveDirect;
+		Parameters->ShadowSoftness = P.RealtimeLightSoftness;
+		Parameters->InvTextureSize = InvTextureSize;
 		Parameters->CompositeMode = P.CompositeMode;
 		Parameters->DebugMode = static_cast<uint32>(FMath::Clamp(P.DebugMode, 0, 5));
 		Parameters->bHasVolume = P.bHasVolume ? 1u : 0u;

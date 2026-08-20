@@ -50,6 +50,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
 	bool bEnabled = true;
 
+	/** When enabled, changing scene lights invalidates RRF-GI temporal history so the composite updates. Does not re-add deferred lights (that double-lit and washed the image). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime")
+	bool bRealtimeLightsEnabled = true;
+
+	/** Fake soft penumbra on hard deferred shadow edges (pixels). 0 = off, 8–20 = visible softness. Does not change Unreal light Source Radius. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "40.0"))
+	float RealtimeLightSoftness = 8.0f;
+
+	/** After a bake finishes, invalidate the plugin history once so realtime light contribution refreshes immediately. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime")
+	bool bRefreshRealtimeLightsAfterBake = true;
+
 	/** Size of the GI blob stored in the level. */
 	UPROPERTY(VisibleAnywhere, Category = "RRF-GI", meta = (DisplayName = "Saved File Size"))
 	FString SavedGIFileSize = TEXT("Not stored");
@@ -74,6 +86,10 @@ public:
 	/** Writes the captured GI into the level so it survives closing the project. */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "RRF-GI", meta = (DisplayName = "Store GI"))
 	void StoreGI();
+
+	/** Invalidates the cached RRF-GI history once so live lights are rebuilt on the next frame. */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "RRF-GI|Runtime", meta = (DisplayName = "Refresh Realtime Lights"))
+	void RefreshRealtimeLights();
 
 	virtual void PostActorCreated() override;
 	virtual void PostDuplicate(EDuplicateMode::Type DuplicateMode) override;

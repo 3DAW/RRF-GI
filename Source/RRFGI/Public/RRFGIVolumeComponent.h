@@ -50,6 +50,8 @@ public:
 	void SetIntensityScale(float InScale) { IntensityScale = InScale; }
 	void RestoreGpuFromSaved();
 	void RequestGpuRestore();
+	void RequestRealtimeLightRefresh();
+	uint32 GetRealtimeLightRefreshId() const { return RealtimeLightRefreshId; }
 	void EnsureBakeId();
 	void AssignNewBakeId();
 	void RebuildBakePreview(const FRRFGIPreviewSettings& Preview);
@@ -137,6 +139,7 @@ private:
 
 	float IntensityScale = 1.0f;
 	bool bHasGpuData = false;
+	uint32 RealtimeLightRefreshId = 1;
 	TArray<FFloat16Color> PreviewGridIrradiance;
 	TArray<FFloat16Color> PreviewGridVisibility;
 	int32 PreviewGridDim = 0;
