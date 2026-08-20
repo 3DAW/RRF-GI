@@ -397,10 +397,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	// When a baked volume is present, do not add LightColorSpot again.
-	// Deferred SceneColor already contains live lights; the volume already
-	// stores baked response. Re-adding them washed interiors white.
-	// CPU RealtimeLightRefreshId invalidates temporal history when lights change.
+	// Do not add LightColorSpot on a baked volume — SceneColor already has deferred
+	// lights and the volume already stores baked response. Re-adding washes white.
+	// Post-bake refresh re-uploads the volume + clears temporal history instead.
 
 	Indirect = clamp(Indirect, 0.0, 8.0);
 	if (bAmbientEnable > 0 && AmbientIntensity > 1e-6)

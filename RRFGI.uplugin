@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 103,
-	"VersionName": "1.03",
+	"Version": 104,
+	"VersionName": "1.04",
 	"FriendlyName": "RRF-GI",
 	"Description": "Radiance Response Field global illumination for Unreal Engine 5.8. GPU bake, per-level persist, runtime evaluate, no ray-tracing cores. Code-only plugin; does not add project content.",
 	"Category": "Rendering",

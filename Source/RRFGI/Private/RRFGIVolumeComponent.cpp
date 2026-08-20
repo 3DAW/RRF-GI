@@ -5,6 +5,9 @@
 #include "RRFGISceneLights.h"
 #include "RRFGIGpuBake.h"
 #include "RRFGISettings.h"
+#include "RRFGIModule.h"
+#include "RRFGIViewExtension.h"
+#include "Modules/ModuleManager.h"
 #include "RHICommandList.h"
 #include "RenderingThread.h"
 #include "RenderTargetPool.h"
@@ -224,6 +227,14 @@ void URRFGIVolumeComponent::RequestRealtimeLightRefresh()
 	if (RealtimeLightRefreshId == 0)
 	{
 		RealtimeLightRefreshId = 1;
+	}
+
+	if (FModuleManager::Get().IsModuleLoaded(TEXT("RRFGI")))
+	{
+		if (TSharedPtr<FRRFGIViewExtension, ESPMode::ThreadSafe> Ext = FRRFGIModule::Get().GetViewExtension())
+		{
+			Ext->BeginPostBakeWarmup(3);
+		}
 	}
 }
 
@@ -968,6 +979,7 @@ void URRFGIVolumeComponent::RestoreGpuFromSaved()
 		SetIntensityScale(Volume->IntensityScale);
 	}
 	const FBox EvalBox = GetEvaluateBounds();
+	RequestRealtimeLightRefresh();
 	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI rebuilt GPU volume from saved bake %d^3 (%s) bounds %.0fx%.0fx%.0f."),
 		Resolution.X, *GetNameSafe(GetOwner()),
 		EvalBox.GetSize().X, EvalBox.GetSize().Y, EvalBox.GetSize().Z);
@@ -1241,6 +1253,10 @@ bool URRFGIVolumeComponent::StoreCapturedGI(const FRRFGIPreviewSettings& Preview
 	bHasBakeBulk = 1;
 	CopyBlobToBulk();
 	bAppliedStoredLook = true;
+	// Safe post-bake refresh: re-upload via the same path as project reload so the
+	// live volume is not left on the raw GPU-bake UAV texture (that path looked flat
+	// until save/load). Does not change lighting math.
+	UploadVolume_RenderThread(Irradiance, Visibility, Resolution);
 	if (!CapturedWorldBounds.IsValid)
 	{
 		if (const AVolume* VolumeOwner = Cast<AVolume>(GetOwner()))

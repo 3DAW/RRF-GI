@@ -156,33 +156,36 @@ void MainPS(
 	float Contact = lerp(1.0, pow(saturate(AO), 1.35), saturate(ContactStrength));
 	float3 Direct = SceneColor * Contact;
 	float DirectLum = dot(max(SceneColor, 0.0), float3(0.2126, 0.7152, 0.0722));
-	float SunMask = saturate(DirectLum * lerp(0.35, 2.4, saturate(PreserveDirect)));
-	float Shadow = saturate(1.0 - SunMask);
+	// Volume bake already stores light response; SceneColor has deferred lights.
+	// Bias hard toward keeping Direct so post-bake interiors don't wash white.
+	float SunMask = saturate(DirectLum * lerp(0.9, 4.5, saturate(PreserveDirect)));
+	float Shadow = pow(saturate(1.0 - SunMask), 1.35);
 	float Mid = Shadow * Shadow;
 	float Deep = Mid * Shadow;
-	// Volume irradiance includes baked light response. SceneColor already has
-	// deferred direct lights. Prefer bounce in shadowed/creased regions so we
-	// restore contrast instead of washing lit white walls.
 	float BounceWeight = saturate(Bounce1) * Shadow
 		+ saturate(Bounce2) * Mid
 		+ saturate(Bounce3) * Deep;
 	float3 Albedo = BaseColor;
-	float3 GiColor = clamp(Indirect, 0.0, 2.5) * Albedo * BounceWeight;
+	// Cap + scale: baked irradiance includes direct; full add doubles lighting.
+	float3 GiColor = clamp(Indirect, 0.0, 1.15) * Albedo * BounceWeight * 0.55;
 	float3 Result = Direct;
 
 	if (CompositeMode == 1)
 	{
-		float3 Lift = saturate(Indirect * Albedo * BounceWeight);
+		// Overlay-tinted lift only — never replace HDR Direct with saturate().
+		float3 Lift = clamp(Indirect * BounceWeight, 0.0, 1.15) * 0.55;
 		float3 Layer = saturate(0.5 + Lift * 0.5);
-		float Mix = saturate(length(Lift) * 2.0);
-		Result = lerp(Direct, OverlayBlend(saturate(Direct), Layer), Mix);
+		float3 OverlayTint = OverlayBlend(Albedo, Layer);
+		float Mix = saturate(dot(Lift, float3(0.2126, 0.7152, 0.0722)) * 1.5);
+		Result = Direct + OverlayTint * Lift * Mix;
 	}
 	else if (CompositeMode == 2)
 	{
-		float3 Lift = saturate(Indirect * Albedo * BounceWeight);
+		float3 Lift = clamp(Indirect * BounceWeight, 0.0, 1.15) * 0.55;
 		float3 Layer = saturate(0.5 + Lift * 0.5);
-		float Mix = saturate(length(Lift) * 2.0);
-		Result = lerp(Direct, SoftLightBlend(saturate(Direct), Layer), Mix);
+		float3 SoftTint = SoftLightBlend(Albedo, Layer);
+		float Mix = saturate(dot(Lift, float3(0.2126, 0.7152, 0.0722)) * 1.5);
+		Result = Direct + SoftTint * Lift * Mix;
 	}
 	else if (CompositeMode == 3)
 	{

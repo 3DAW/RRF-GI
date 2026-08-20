@@ -22,6 +22,12 @@ public:
 
 	virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override;
 
+	/** Drop temporal history so the next frames re-evaluate live lights after bake/refresh. */
+	void InvalidateTemporalHistory();
+
+	/** After bake/restore: force current-frame GI for a short period (no history smear). */
+	void BeginPostBakeWarmup(int32 FrameCount = 48);
+
 private:
 	void ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSceneView* InView) const;
 	void GatherLightBasis(const FSceneView& View);
@@ -156,4 +162,6 @@ private:
 	mutable FCriticalSection PassStateCS;
 	TMap<uint64, FRRFGIPassState> PassByScene;
 	TMap<uint64, TSharedPtr<FHistory>> HistoryByScene;
+	/** Game-thread warmup counter; SetupView forces TemporalAlpha=1 while > 0. */
+	mutable int32 PostBakeWarmupFrames = 0;
 };

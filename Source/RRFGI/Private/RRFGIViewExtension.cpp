@@ -112,6 +112,23 @@ bool FRRFGIViewExtension::IsActiveThisFrame_Internal(const FSceneViewExtensionCo
 	return Subsystem && Subsystem->HasEnabledVolume();
 }
 
+void FRRFGIViewExtension::InvalidateTemporalHistory()
+{
+	// Extension lifetime matches the module; safe to capture this for one render flush.
+	FRRFGIViewExtension* Self = this;
+	ENQUEUE_RENDER_COMMAND(RRFGIInvalidateTemporalHistory)(
+		[Self](FRHICommandListImmediate& /*RHICmdList*/)
+		{
+			Self->HistoryByScene.Empty();
+		});
+}
+
+void FRRFGIViewExtension::BeginPostBakeWarmup(int32 FrameCount)
+{
+	PostBakeWarmupFrames = FMath::Clamp(FrameCount, 1, 120);
+	InvalidateTemporalHistory();
+}
+
 void FRRFGIViewExtension::ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSceneView* InView) const
 {
 	const UWorld* World = InViewFamily.Scene ? InViewFamily.Scene->GetWorld() : nullptr;
@@ -401,6 +418,11 @@ FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() con
 	P.DenoisePatchRadius = DenoisePatchRadius;
 	P.DenoiseWaveletThreshold = DenoiseWaveletThreshold;
 	P.TemporalAlpha = TemporalAlpha;
+	if (PostBakeWarmupFrames > 0)
+	{
+		P.TemporalAlpha = 1.0f;
+		--PostBakeWarmupFrames;
+	}
 	P.bContactCorrection = bContactCorrection;
 	P.bTemporalReconstruction = bTemporalReconstruction;
 	P.bScreenSpaceGI = bScreenSpaceGI;

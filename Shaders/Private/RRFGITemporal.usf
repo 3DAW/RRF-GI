@@ -129,8 +129,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float AOReject = saturate(abs(History.a - Current.a) * 2.2);
 	float MotionReject = saturate((MotionPx - 2.0) / 10.0);
 	float CameraReject = saturate(CameraShift / 4.0);
-	// Bias strongly toward current so camera pans don't leave edge trails.
-	float Alpha = max(max(TemporalAlpha, 0.35), max(ColorReject * 0.25, max(AOReject * 0.2, max(MotionReject, CameraReject))));
+	// Bias toward current so pans don't leave trails, but not so hard that a
+	// bright post-bake frame locks the image white.
+	float Alpha = max(max(TemporalAlpha, 0.18), max(ColorReject * 0.25, max(AOReject * 0.2, max(MotionReject, CameraReject))));
 	Alpha = saturate(Alpha);
 	float AO = lerp(History.a, Current.a, Alpha);
 	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));
