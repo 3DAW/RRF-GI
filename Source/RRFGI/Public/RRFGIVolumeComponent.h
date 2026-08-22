@@ -8,6 +8,7 @@
 #include "RHIResources.h"
 #include "RHIGPUReadback.h"
 #include "Serialization/BulkData.h"
+#include "UObject/ObjectSaveContext.h"
 #include "RRFGITypes.h"
 #include "RRFGIVolumeComponent.generated.h"
 
@@ -32,6 +33,7 @@ public:
 	virtual void PostEditImport() override;
 #endif
 	virtual void Serialize(FArchive& Ar) override;
+	virtual void PreSave(FObjectPreSaveContext ObjectSaveContext) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 	void CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview);
@@ -70,7 +72,6 @@ public:
 private:
 	void ReleaseGpuData();
 	void UploadVolume_RenderThread(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, FIntVector Dims);
-	void CompactSavedVoxels(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, int32 Dim);
 	void ScatterSavedVoxels(TArray<FFloat16Color>& OutIrradiance, TArray<FFloat16Color>& OutVisibility) const;
 	void PackSavedBakeBlob();
 	bool UnpackSavedBakeBlob();
@@ -81,7 +82,7 @@ private:
 	void ApplyCapturedBounds(const FBox& WorldBounds);
 	void StopRestoreTickIfIdle();
 	bool CanUploadGpu() const;
-	void CopyBlobToBulk();
+	void ReleaseBakeBulk();
 	void CopyBulkToBlob();
 	FString GetMapFolderName() const;
 	FString MakeSidecarRelativePath() const;
@@ -90,7 +91,6 @@ private:
 	bool WriteExternalBakeFile();
 	bool ReadExternalBakeFile();
 
-	void BlurVolumeField(TArray<FFloat16Color>& Irradiance, TArray<FFloat16Color>& Visibility, int32 Dim);
 	void BuildBakePreviewFromDense(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, int32 Dim, const FRRFGIPreviewSettings& Preview);
 
 	UPROPERTY()
@@ -105,12 +105,15 @@ private:
 	UPROPERTY()
 	bool bBakedLightShadows = false;
 
-	/** Compact bake payload. Kept as UPROPERTY so old maps still load; new saves put the bytes in SavedBakeBulk. */
+	/** In-memory bake. Super::Serialize writes this empty; the bytes go out as a raw payload so Save As cannot hit FByteBulkData. */
 	UPROPERTY()
 	TArray<uint8> SavedBakeBlob;
 
 	UPROPERTY()
 	uint8 bHasBakeBulk = 0;
+
+	UPROPERTY()
+	uint8 bHasCustomBakePayload = 0;
 
 	UPROPERTY()
 	int32 BakeSerial = 0;
@@ -133,6 +136,7 @@ private:
 	bool bAppliedStoredLook = false;
 	bool bRestoreInProgress = false;
 	bool bLoggedMissingBake = false;
+	int32 BakeSerializeDepth = 0;
 
 	TArray<FRRFGISavedVoxel> SavedVoxels;
 	TArray<FRRFGIBakePreviewPoint> BakePreview;

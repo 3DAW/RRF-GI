@@ -81,8 +81,8 @@ struct FRRFGILightBasis
 UENUM(BlueprintType)
 enum class ERRFGIBakeDevice : uint8
 {
-	CPU UMETA(DisplayName = "CPU (collision traces, slower, more exact tris)"),
-	GPU UMETA(DisplayName = "GPU (voxel occupancy, much faster)")
+	CPU UMETA(Hidden),
+	GPU UMETA(DisplayName = "GPU")
 };
 
 UENUM(BlueprintType)
@@ -314,8 +314,8 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	ERRFGIBakeQuality Quality = ERRFGIBakeQuality::Balanced;
 
-	/** GPU occupancy bake is seconds; CPU collision traces are minutes. Compare both. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
+	/** Kept for old bake files. Capture is GPU-only. */
+	UPROPERTY()
 	ERRFGIBakeDevice BakeDevice = ERRFGIBakeDevice::GPU;
 
 	/** 0 = use Quality preset. Values below 8 are ignored. 8-64 overrides ray count. */

@@ -25,7 +25,7 @@ Install from Fab, then enable **RRF-GI** in **Edit → Plugins**. No content is 
 ## Workflow
 
 1. Place an **RRFGI Volume** around the space that should receive GI. Scale it so it covers the room or building, not a small cube on the floor.
-2. Select the volume and click **Capture Fallback Field**. Use **GPU** bake (CPU bake of large volumes can freeze the editor).
+2. Select the volume and click **Capture Fallback Field**.
 3. Wait until the viewport matches the captured look.
 4. Click **Store GI** if capture did not already store (the log should mention a dense volume packed into the level actor).
 5. **Save the level.** The bake lives on that actor inside the map. Packaged games load it from there; no recapture on startup.

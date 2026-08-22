@@ -76,9 +76,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	if (AN.z >= AN.x && AN.z >= AN.y)
 	{
-		for (int Y = Amin.y; Y <= Amax.y; Y++)
+		int SpanX = max(Amax.x - Amin.x + 1, 1);
+		int SpanY = max(Amax.y - Amin.y + 1, 1);
+		int Step = max(1, (SpanX * SpanY + 2047) / 2048);
+		for (int Y = Amin.y; Y <= Amax.y; Y += Step)
 		{
-			for (int X = Amin.x; X <= Amax.x; X++)
+			for (int X = Amin.x; X <= Amax.x; X += Step)
 			{
 				float2 P = float2(X, Y) + 0.5;
 				if (!PointInTri2D(P, VA.xy, VB.xy, VC.xy))
@@ -95,9 +98,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	else if (AN.y >= AN.x)
 	{
-		for (int Z = Amin.z; Z <= Amax.z; Z++)
+		int SpanX = max(Amax.x - Amin.x + 1, 1);
+		int SpanZ = max(Amax.z - Amin.z + 1, 1);
+		int Step = max(1, (SpanX * SpanZ + 2047) / 2048);
+		for (int Z = Amin.z; Z <= Amax.z; Z += Step)
 		{
-			for (int X = Amin.x; X <= Amax.x; X++)
+			for (int X = Amin.x; X <= Amax.x; X += Step)
 			{
 				float2 P = float2(X, Z) + 0.5;
 				if (!PointInTri2D(P, VA.xz, VB.xz, VC.xz))
@@ -114,9 +120,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	else
 	{
-		for (int Z = Amin.z; Z <= Amax.z; Z++)
+		int SpanY = max(Amax.y - Amin.y + 1, 1);
+		int SpanZ = max(Amax.z - Amin.z + 1, 1);
+		int Step = max(1, (SpanY * SpanZ + 2047) / 2048);
+		for (int Z = Amin.z; Z <= Amax.z; Z += Step)
 		{
-			for (int Y = Amin.y; Y <= Amax.y; Y++)
+			for (int Y = Amin.y; Y <= Amax.y; Y += Step)
 			{
 				float2 P = float2(Y, Z) + 0.5;
 				if (!PointInTri2D(P, VA.yz, VB.yz, VC.yz))

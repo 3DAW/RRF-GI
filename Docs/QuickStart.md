@@ -42,8 +42,7 @@ For the full feature list, project settings, bake options, packaging, and troubl
 
 2. **Select the volume** in the viewport or World Outliner.
 
-3. In the **Details** panel, under **RRF-GI**, click **Capture Fallback Field → GPU Bake**.  
-   CPU bake is available for small volumes; for anything larger than a single room, use GPU.
+3. In the **Details** panel, under **RRF-GI**, click **Capture Fallback Field**.
 
 4. Wait for the progress notification in the bottom-right corner.  
    The viewport will update with indirect lighting while the bake runs.

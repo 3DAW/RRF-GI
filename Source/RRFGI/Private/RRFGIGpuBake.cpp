@@ -30,9 +30,6 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "RHIStaticStates.h"
-#if WITH_EDITORONLY_DATA
-#include "MeshDescription.h"
-#endif
 #include "Misc/Compression.h"
 #include "Math/Float16Color.h"
 
@@ -137,21 +134,44 @@ namespace
 		Vertices.Add(FVector4f(FVector3f(C), 1.0f));
 	}
 
+	int32 PickOccupancyLOD(const UStaticMesh* Mesh)
+	{
+		if (!Mesh || !Mesh->GetRenderData() || Mesh->GetRenderData()->LODResources.Num() == 0)
+		{
+			return INDEX_NONE;
+		}
+
+		const FStaticMeshRenderData* RenderData = Mesh->GetRenderData();
+		for (int32 LodIndex = RenderData->LODResources.Num() - 1; LodIndex >= 0; --LodIndex)
+		{
+			const FStaticMeshLODResources& LOD = RenderData->LODResources[LodIndex];
+			if (LOD.VertexBuffers.PositionVertexBuffer.GetNumVertices() >= 3
+				&& LOD.IndexBuffer.GetNumIndices() >= 3)
+			{
+				return LodIndex;
+			}
+		}
+		return INDEX_NONE;
+	}
+
 	void AppendFromRenderLOD(
 		TArray<FVector4f>& Vertices,
 		const UStaticMesh* Mesh,
 		const FTransform& Transform,
 		const FBox& WorldBounds,
-		int32 MaxVertices)
+		int32 MaxVertices,
+		int32 LodIndex,
+		int32 TriangleStride)
 	{
-		if (!Mesh || !Mesh->GetRenderData() || Mesh->GetRenderData()->LODResources.Num() == 0)
+		if (!Mesh || !Mesh->GetRenderData() || !Mesh->GetRenderData()->LODResources.IsValidIndex(LodIndex))
 		{
 			return;
 		}
 
-		const FStaticMeshLODResources& LOD = Mesh->GetRenderData()->LODResources[0];
+		const FStaticMeshLODResources& LOD = Mesh->GetRenderData()->LODResources[LodIndex];
 		const FPositionVertexBuffer& Positions = LOD.VertexBuffers.PositionVertexBuffer;
-		if (Positions.GetAllocatedSize() == 0 || LOD.IndexBuffer.GetAllocatedSize() == 0)
+		const int32 VertCount = static_cast<int32>(Positions.GetNumVertices());
+		if (VertCount < 3 || LOD.IndexBuffer.GetNumIndices() < 3)
 		{
 			return;
 		}
@@ -163,55 +183,59 @@ namespace
 			return;
 		}
 
-		for (int32 I = 0; I + 2 < IndexCount && Vertices.Num() + 3 <= MaxVertices; I += 3)
+		const int32 Stride = FMath::Max(TriangleStride, 1) * 3;
+		for (int32 I = 0; I + 2 < IndexCount && Vertices.Num() + 3 <= MaxVertices; I += Stride)
 		{
-			const FVector A = Transform.TransformPosition(FVector(Positions.VertexPosition(Indices[I])));
-			const FVector B = Transform.TransformPosition(FVector(Positions.VertexPosition(Indices[I + 1])));
-			const FVector C = Transform.TransformPosition(FVector(Positions.VertexPosition(Indices[I + 2])));
-			AppendTriangle(Vertices, A, B, C, WorldBounds, MaxVertices);
-		}
-	}
-
-#if WITH_EDITORONLY_DATA
-	void AppendFromMeshDescription(
-		TArray<FVector4f>& Vertices,
-		const UStaticMesh* Mesh,
-		const FTransform& Transform,
-		const FBox& WorldBounds,
-		int32 MaxVertices)
-	{
-		if (!Mesh)
-		{
-			return;
-		}
-
-		const FMeshDescription* Description = Mesh->GetMeshDescription(0);
-		if (!Description || Description->Triangles().Num() == 0)
-		{
-			return;
-		}
-
-		const TVertexAttributesRef<const FVector3f> VertexPositions = Description->GetVertexPositions();
-		for (const FTriangleID TriangleID : Description->Triangles().GetElementIDs())
-		{
-			if (Vertices.Num() + 3 > MaxVertices)
-			{
-				return;
-			}
-
-			const TArrayView<const FVertexID> TriVerts = Description->GetTriangleVertices(TriangleID);
-			if (TriVerts.Num() < 3)
+			const int32 IA = static_cast<int32>(Indices[I]);
+			const int32 IB = static_cast<int32>(Indices[I + 1]);
+			const int32 IC = static_cast<int32>(Indices[I + 2]);
+			if (IA < 0 || IB < 0 || IC < 0 || IA >= VertCount || IB >= VertCount || IC >= VertCount)
 			{
 				continue;
 			}
 
-			const FVector A = Transform.TransformPosition(FVector(VertexPositions[TriVerts[0]]));
-			const FVector B = Transform.TransformPosition(FVector(VertexPositions[TriVerts[1]]));
-			const FVector C = Transform.TransformPosition(FVector(VertexPositions[TriVerts[2]]));
+			const FVector A = Transform.TransformPosition(FVector(Positions.VertexPosition(IA)));
+			const FVector B = Transform.TransformPosition(FVector(Positions.VertexPosition(IB)));
+			const FVector C = Transform.TransformPosition(FVector(Positions.VertexPosition(IC)));
 			AppendTriangle(Vertices, A, B, C, WorldBounds, MaxVertices);
 		}
 	}
-#endif
+
+	void AppendBoundsBox(
+		TArray<FVector4f>& Vertices,
+		const FBox& MeshBox,
+		const FBox& WorldBounds,
+		int32 MaxVertices)
+	{
+		if (!MeshBox.Intersect(WorldBounds) || Vertices.Num() + 36 > MaxVertices)
+		{
+			return;
+		}
+
+		const FVector Min = MeshBox.Min;
+		const FVector Max = MeshBox.Max;
+		const FVector Corners[8] = {
+			FVector(Min.X, Min.Y, Min.Z), FVector(Max.X, Min.Y, Min.Z),
+			FVector(Max.X, Max.Y, Min.Z), FVector(Min.X, Max.Y, Min.Z),
+			FVector(Min.X, Min.Y, Max.Z), FVector(Max.X, Min.Y, Max.Z),
+			FVector(Max.X, Max.Y, Max.Z), FVector(Min.X, Max.Y, Max.Z)
+		};
+		const int32 Faces[12][3] = {
+			{0, 1, 2}, {0, 2, 3}, {4, 6, 5}, {4, 7, 6},
+			{0, 4, 5}, {0, 5, 1}, {3, 2, 6}, {3, 6, 7},
+			{0, 3, 7}, {0, 7, 4}, {1, 5, 6}, {1, 6, 2}
+		};
+		for (int32 T = 0; T < 12; ++T)
+		{
+			AppendTriangle(
+				Vertices,
+				Corners[Faces[T][0]],
+				Corners[Faces[T][1]],
+				Corners[Faces[T][2]],
+				WorldBounds,
+				MaxVertices);
+		}
+	}
 
 	void AppendTransformedMesh(
 		TArray<FVector4f>& Vertices,
@@ -232,14 +256,25 @@ namespace
 			return;
 		}
 
+		const int32 LodIndex = PickOccupancyLOD(Mesh);
 		const int32 CountBefore = Vertices.Num();
-		AppendFromRenderLOD(Vertices, Mesh, Transform, WorldBounds, MaxVertices);
-#if WITH_EDITORONLY_DATA
+		if (LodIndex != INDEX_NONE)
+		{
+			const FStaticMeshLODResources& LOD = Mesh->GetRenderData()->LODResources[LodIndex];
+			const int32 TriangleCount = FMath::Max(LOD.IndexBuffer.GetNumIndices() / 3, 1);
+			const float MeshCm = static_cast<float>(WorldMeshBox.GetSize().GetMax());
+			const float VolumeCm = static_cast<float>(WorldBounds.GetSize().GetMax());
+			const int32 Budget = FMath::Clamp(
+				FMath::RoundToInt((MeshCm / FMath::Max(VolumeCm, 1.0f)) * 80000.0f),
+				48,
+				8000);
+			const int32 Stride = FMath::Max(1, TriangleCount / Budget);
+			AppendFromRenderLOD(Vertices, Mesh, Transform, WorldBounds, MaxVertices, LodIndex, Stride);
+		}
 		if (Vertices.Num() == CountBefore)
 		{
-			AppendFromMeshDescription(Vertices, Mesh, Transform, WorldBounds, MaxVertices);
+			AppendBoundsBox(Vertices, WorldMeshBox, WorldBounds, MaxVertices);
 		}
-#endif
 	}
 
 	int32 LandscapeStep(float VoxelCm, float QuadCm, int32 Quads)
@@ -423,11 +458,16 @@ bool RRFGIRunGpuBake(
 			RequestedDim, Dim, VolumeMaxCm / FMath::Max(Dim, 1));
 	}
 	const int32 SampleCount = GpuSampleCount(Settings);
-	const int32 MaxVertices = 2000000 * 3;
+	const int32 MaxVertices = 120000 * 3;
+
+	FScopedSlowTask Slow(4.0f, NSLOCTEXT("RRFGI", "GpuBake", "RRF-GI GPU bake"));
+	Slow.MakeDialog(true);
+	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "GpuBakeGather", "Gathering occupancy meshes..."));
 
 	TArray<FVector4f> Vertices;
-	Vertices.Reserve(FMath::Min(MaxVertices, 500000));
+	Vertices.Reserve(FMath::Min(MaxVertices, 120000));
 
+	int32 VisitedComponents = 0;
 	for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
 	{
 		UStaticMeshComponent* Component = *It;
@@ -439,11 +479,28 @@ bool RRFGIRunGpuBake(
 		{
 			continue;
 		}
+		if (Vertices.Num() >= MaxVertices)
+		{
+			break;
+		}
+
+		++VisitedComponents;
+		if ((VisitedComponents & 15) == 0)
+		{
+			Slow.EnterProgressFrame(0.0f);
+			if (Slow.ShouldCancel())
+			{
+				UE_LOG(LogRRFGIGpuBake, Warning, TEXT("RRF-GI GPU bake cancelled while gathering meshes."));
+				return false;
+			}
+		}
 
 		if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Component))
 		{
 			const int32 InstanceCount = ISM->GetInstanceCount();
-			for (int32 InstanceIndex = 0; InstanceIndex < InstanceCount && Vertices.Num() < MaxVertices; ++InstanceIndex)
+			const int32 MaxInstances = 64;
+			const int32 InstanceStride = FMath::Max(1, InstanceCount / MaxInstances);
+			for (int32 InstanceIndex = 0; InstanceIndex < InstanceCount && Vertices.Num() < MaxVertices; InstanceIndex += InstanceStride)
 			{
 				FTransform InstanceTransform;
 				ISM->GetInstanceTransform(InstanceIndex, InstanceTransform, true);
@@ -459,6 +516,12 @@ bool RRFGIRunGpuBake(
 	AppendLandscape(Vertices, World, WorldBounds, OccDim, MaxVertices);
 
 	const uint32 TriangleCount = static_cast<uint32>(Vertices.Num() / 3);
+	if (Vertices.Num() >= MaxVertices)
+	{
+		UE_LOG(LogRRFGIGpuBake, Warning,
+			TEXT("RRF-GI GPU bake capped occupancy at %u triangles so the editor stays responsive."),
+			TriangleCount);
+	}
 	UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI GPU bake: %u triangles, occupancy %d^3, GI %d^3, %d rays."),
 		TriangleCount, OccDim, Dim, SampleCount);
 
@@ -489,6 +552,7 @@ bool RRFGIRunGpuBake(
 	const FVector3f VolumeSize(WorldBounds.Max - WorldBounds.Min);
 	const FVector3f Sky(SkyColor.R, SkyColor.G, SkyColor.B);
 
+	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "GpuBakeDispatch", "Dispatching GPU voxelize + bounce..."));
 	ENQUEUE_RENDER_COMMAND(RRFGIGpuBake)(
 		[Result, Done, VerticesCopy = MoveTemp(VerticesCopy), Packed, PackedCount, VolumeMin, VolumeSize, Sky, Dim, OccDim, SampleCount, Settings, TriangleCount, BounceStrength]
 		(FRHICommandListImmediate& RHICmdList) mutable
@@ -685,6 +749,7 @@ bool RRFGIRunGpuBake(
 			Done->Trigger();
 		});
 
+	Slow.EnterProgressFrame(2.0f, NSLOCTEXT("RRFGI", "GpuBakeWait", "Waiting for GPU..."));
 	FlushRenderingCommands();
 	Done->Wait();
 	FPlatformProcess::ReturnSynchEventToPool(Done);
@@ -1199,6 +1264,13 @@ bool RRFGIRestoreGpuBake(
 	if (!RRFGIParseBakeBlob(Blob, Dim, VoxelCount, HeaderBytes, Bounds))
 	{
 		UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI restore blob is missing or truncated (%d bytes)."), Blob.Num());
+		return false;
+	}
+	if (RRFGIIsDenseBakeBlob(Blob) || VoxelCount > 65535 * 64)
+	{
+		UE_LOG(LogRRFGIGpuBake, Error,
+			TEXT("RRF-GI GPU scatter restore refused for %d voxels (dense or over dispatch limit). Use the CPU unpack path."),
+			VoxelCount);
 		return false;
 	}
 

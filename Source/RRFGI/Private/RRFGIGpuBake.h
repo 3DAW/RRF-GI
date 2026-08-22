@@ -73,7 +73,7 @@ inline void RRFGIUnpackStoredState(const float In[RRFGIBakeStateFloats], FRRFGIS
 {
 	S.Bake.Resolution = FMath::Clamp(FMath::RoundToInt(In[0]), 8, RRFGI_MAX_BAKE_RESOLUTION);
 	S.Bake.Quality = static_cast<ERRFGIBakeQuality>(FMath::Clamp(FMath::RoundToInt(In[1]), 0, 3));
-	S.Bake.BakeDevice = static_cast<ERRFGIBakeDevice>(FMath::Clamp(FMath::RoundToInt(In[2]), 0, 1));
+	S.Bake.BakeDevice = ERRFGIBakeDevice::GPU;
 	S.Bake.MonteCarloSamples = FMath::Clamp(FMath::RoundToInt(In[3]), 0, 64);
 	S.Bake.OcclusionRayLength = In[4];
 	S.Bake.AOContrast = In[5];

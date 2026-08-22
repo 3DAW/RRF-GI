@@ -26,8 +26,7 @@ Typical use: interiors and authored spaces where you want stable bounced light t
 | Feature | What it does |
 |---|---|
 | **RRFGI Volume actor** | Placeable volume that owns one GI field. |
-| **GPU bake** | Occupancy-based Monte Carlo capture on the GPU. Prefer this for anything larger than a tiny room. |
-| **CPU bake** | Collision-trace capture. Slower and more exact for small volumes. |
+| **GPU bake** | Occupancy-based Monte Carlo capture on the GPU. |
 | **Store GI** | Serializes the dense bake into the volume actor in the level. Packaged games load it from there. |
 | **Runtime evaluate** | Reconstructs indirect light from the stored field, current GBuffer, and scene lights. |
 | **Albedo composite** | Mixes GI with scene color while keeping material texture color. |
@@ -125,7 +124,6 @@ Place one volume per authored space. Overlapping volumes add together; keep them
 
 1. Select the volume.
 2. In **Details → RRF-GI → Bake**:
-   - **Bake Device** = GPU
    - **Quality** = Balanced (16 rays)
    - **Resolution** = 64 is a good start (large volumes are capped automatically so cells stay around ~20 cm)
 3. Click **Capture Fallback Field**.
@@ -158,7 +156,6 @@ Recapture only when geometry or the sun / light layout changes.
 |---|---|
 | Resolution | Grid size per axis. Large worlds cap automatically. 512 is for small interiors only. |
 | Quality | Fast 8 / Balanced 16 / Quality 32 / Ultra 48 rays |
-| Bake Device | GPU (seconds) or CPU (minutes) |
 | Monte Carlo Samples | 0 = use Quality. 8–64 overrides ray count |
 | Occlusion Ray Length | Hemisphere / AO ray length in cm |
 | AO Contrast | 1 = linear, 1.5–2 = stronger corners |
