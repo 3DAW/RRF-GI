@@ -24,6 +24,30 @@ void Stamp(int3 C)
 	InterlockedMax(Occupancy[OccupancyIndex(C)], 1);
 }
 
+void StampThin(int3 C, int Axis, int Extra)
+{
+	Stamp(C);
+	if (Extra <= 0)
+	{
+		return;
+	}
+	int3 D = int3(0, 0, 0);
+	if (Axis == 0)
+	{
+		D.x = 1;
+	}
+	else if (Axis == 1)
+	{
+		D.y = 1;
+	}
+	else
+	{
+		D.z = 1;
+	}
+	Stamp(C - D);
+	Stamp(C + D);
+}
+
 bool PointInTri2D(float2 P, float2 A, float2 B, float2 C)
 {
 	float2 V0 = C - A;
@@ -74,14 +98,25 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	Amin = clamp(Amin, int3(0, 0, 0), OccupancyDim - 1);
 	Amax = clamp(Amax, int3(0, 0, 0), OccupancyDim - 1);
 
+	// Always thicken by 1 voxel along the face normal. Large one-sided walls
+	// used to stamp Extra=0 (only tiny tris got thickness) so DDA slipped
+	// through ceiling/floor seams and lit the room from behind the mesh.
+	const int Extra = 1;
+	int Axis = 0;
 	if (AN.z >= AN.x && AN.z >= AN.y)
 	{
-		int SpanX = max(Amax.x - Amin.x + 1, 1);
-		int SpanY = max(Amax.y - Amin.y + 1, 1);
-		int Step = max(1, (SpanX * SpanY + 2047) / 2048);
-		for (int Y = Amin.y; Y <= Amax.y; Y += Step)
+		Axis = 2;
+	}
+	else if (AN.y >= AN.x)
+	{
+		Axis = 1;
+	}
+
+	if (Axis == 2)
+	{
+		for (int Y = Amin.y; Y <= Amax.y; Y++)
 		{
-			for (int X = Amin.x; X <= Amax.x; X += Step)
+			for (int X = Amin.x; X <= Amax.x; X++)
 			{
 				float2 P = float2(X, Y) + 0.5;
 				if (!PointInTri2D(P, VA.xy, VB.xy, VC.xy))
@@ -89,21 +124,15 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					continue;
 				}
 				float Zf = VA.z - (N.x * (P.x - VA.x) + N.y * (P.y - VA.y)) / N.z;
-				int Zi = int(floor(Zf));
-				Stamp(int3(X, Y, Zi - 1));
-				Stamp(int3(X, Y, Zi));
-				Stamp(int3(X, Y, Zi + 1));
+				StampThin(int3(X, Y, int(floor(Zf))), 2, Extra);
 			}
 		}
 	}
-	else if (AN.y >= AN.x)
+	else if (Axis == 1)
 	{
-		int SpanX = max(Amax.x - Amin.x + 1, 1);
-		int SpanZ = max(Amax.z - Amin.z + 1, 1);
-		int Step = max(1, (SpanX * SpanZ + 2047) / 2048);
-		for (int Z = Amin.z; Z <= Amax.z; Z += Step)
+		for (int Z = Amin.z; Z <= Amax.z; Z++)
 		{
-			for (int X = Amin.x; X <= Amax.x; X += Step)
+			for (int X = Amin.x; X <= Amax.x; X++)
 			{
 				float2 P = float2(X, Z) + 0.5;
 				if (!PointInTri2D(P, VA.xz, VB.xz, VC.xz))
@@ -111,21 +140,15 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					continue;
 				}
 				float Yf = VA.y - (N.x * (P.x - VA.x) + N.z * (P.y - VA.z)) / N.y;
-				int Yi = int(floor(Yf));
-				Stamp(int3(X, Yi - 1, Z));
-				Stamp(int3(X, Yi, Z));
-				Stamp(int3(X, Yi + 1, Z));
+				StampThin(int3(X, int(floor(Yf)), Z), 1, Extra);
 			}
 		}
 	}
 	else
 	{
-		int SpanY = max(Amax.y - Amin.y + 1, 1);
-		int SpanZ = max(Amax.z - Amin.z + 1, 1);
-		int Step = max(1, (SpanY * SpanZ + 2047) / 2048);
-		for (int Z = Amin.z; Z <= Amax.z; Z += Step)
+		for (int Z = Amin.z; Z <= Amax.z; Z++)
 		{
-			for (int Y = Amin.y; Y <= Amax.y; Y += Step)
+			for (int Y = Amin.y; Y <= Amax.y; Y++)
 			{
 				float2 P = float2(Y, Z) + 0.5;
 				if (!PointInTri2D(P, VA.yz, VB.yz, VC.yz))
@@ -133,10 +156,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					continue;
 				}
 				float Xf = VA.x - (N.y * (P.x - VA.y) + N.z * (P.y - VA.z)) / N.x;
-				int Xi = int(floor(Xf));
-				Stamp(int3(Xi - 1, Y, Z));
-				Stamp(int3(Xi, Y, Z));
-				Stamp(int3(Xi + 1, Y, Z));
+				StampThin(int3(int(floor(Xf)), Y, Z), 0, Extra);
 			}
 		}
 	}

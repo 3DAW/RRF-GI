@@ -23,6 +23,7 @@ float RayLength;
 float ShellCm;
 float AOContrast;
 float AOFalloff;
+float ShadowSoftnessCm;
 
 int OccupancyIndex(int3 C)
 {
@@ -87,36 +88,71 @@ bool DDAHit(float3 Origin, float3 Dir, float MaxDist, out float HitDist)
 			HitDist = Dist;
 			return true;
 		}
-		if (TMax.x < TMax.y)
+
+		float Tx = TMax.x;
+		float Ty = TMax.y;
+		float Tz = TMax.z;
+		int3 Next = Cell;
+		float NextDist;
+		if (Tx <= Ty && Tx <= Tz)
 		{
-			if (TMax.x < TMax.z)
+			NextDist = Tx;
+			Next.x += Step.x;
+			TMax.x += TDelta.x;
+			if (I > 0)
 			{
-				Dist = TMax.x;
-				TMax.x += TDelta.x;
-				Cell.x += Step.x;
+				if (Ty - Tx <= TDelta.y * 0.1 && Occupied(int3(Next.x, Cell.y + Step.y, Cell.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
+				if (Tz - Tx <= TDelta.z * 0.1 && Occupied(int3(Next.x, Cell.y, Cell.z + Step.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
 			}
-			else
+		}
+		else if (Ty <= Tz)
+		{
+			NextDist = Ty;
+			Next.y += Step.y;
+			TMax.y += TDelta.y;
+			if (I > 0)
 			{
-				Dist = TMax.z;
-				TMax.z += TDelta.z;
-				Cell.z += Step.z;
+				if (Tx - Ty <= TDelta.x * 0.1 && Occupied(int3(Cell.x + Step.x, Next.y, Cell.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
+				if (Tz - Ty <= TDelta.z * 0.1 && Occupied(int3(Cell.x, Next.y, Cell.z + Step.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
 			}
 		}
 		else
 		{
-			if (TMax.y < TMax.z)
+			NextDist = Tz;
+			Next.z += Step.z;
+			TMax.z += TDelta.z;
+			if (I > 0)
 			{
-				Dist = TMax.y;
-				TMax.y += TDelta.y;
-				Cell.y += Step.y;
-			}
-			else
-			{
-				Dist = TMax.z;
-				TMax.z += TDelta.z;
-				Cell.z += Step.z;
+				if (Tx - Tz <= TDelta.x * 0.1 && Occupied(int3(Cell.x + Step.x, Cell.y, Next.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
+				if (Ty - Tz <= TDelta.y * 0.1 && Occupied(int3(Cell.x, Cell.y + Step.y, Next.z)) > 0)
+				{
+					HitDist = Dist;
+					return true;
+				}
 			}
 		}
+		Cell = Next;
+		Dist = NextDist;
 		if (Dist > MaxDist)
 		{
 			HitDist = MaxDist;
@@ -196,6 +232,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 IrradianceSum = 0;
 	float3 DominantDir = float3(0, 0, 1);
 	float DominantWeight = 0;
+	float LightVisSum = 0;
+	float LightVisWeight = 0;
 
 	[loop]
 	for (int K = 0; K < Count; K++)
@@ -233,6 +271,26 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			LightDir = LightDirType[L].xyz;
 		}
+		else if (Type >= 3.5)
+		{
+			float3 Center = LightPos;
+			float3 HalfExt = max(LightDirType[L].xyz, 1.0);
+			float3 Closest = clamp(WorldPos, Center - HalfExt, Center + HalfExt);
+			float3 ToLight = Closest - WorldPos;
+			float Dist = length(ToLight);
+			if (Dist < 1e-3)
+			{
+				LightDir = float3(0, 0, 1);
+				Atten = 1.0;
+			}
+			else
+			{
+				LightDir = ToLight / Dist;
+				float Range = max(LightColorSpot[L].w, 1.0);
+				float X = saturate(1.0 - Dist / Range);
+				Atten = X * X;
+			}
+		}
 		else
 		{
 			float3 ToLight = LightPos - WorldPos;
@@ -240,7 +298,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			LightDir = ToLight / max(Dist, 1e-4);
 			float X = saturate(1.0 - Dist * LightPosRadius[L].w);
 			Atten = X * X;
-			if (Type > 2.5)
+			if (Type > 2.5 && Type < 3.5)
 			{
 				float CosSpot = saturate(dot(LightDir, -LightDirType[L].xyz));
 				float Outer = LightColorSpot[L].w;
@@ -255,13 +313,24 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		int ShadowRays = 1;
 		if (bBakeLightShadows > 0)
 		{
-			ShadowRays = (bSoftShadows > 0) ? 4 : 2;
+			int DimMax = max(max(VolumeDim.x, VolumeDim.y), VolumeDim.z);
+			ShadowRays = (bSoftShadows > 0)
+				? ((DimMax >= 160) ? 2 : 4)
+				: 2;
 		}
 		else if (bSoftShadows > 0 && Type > 1.5 && LightColorSpot[L].w > 4.0)
 		{
 			ShadowRays = 4;
 		}
 		float Vis = 0;
+		float Penumbra = max(ShadowSoftnessCm, 4.0);
+		bool bArea = (Type > 1.5 && Type < 2.5 && LightColorSpot[L].w > 4.0);
+		float3 AreaFacing = LightDirType[L].xyz;
+		if (bArea)
+		{
+			Penumbra = max(Penumbra, LightColorSpot[L].w);
+			AreaFacing = AreaFacing / max(length(AreaFacing), 1e-4);
+		}
 		[loop]
 		for (int R = 0; R < ShadowRays; R++)
 		{
@@ -269,20 +338,36 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float MaxDist = Type < 1.5 ? max(RayLength, length(VolumeWorldSize)) : length(LightPos - WorldPos);
 			if (ShadowRays > 1)
 			{
-				float3 T = normalize(cross(LightDir, float3(0.004, 1, 0.007)));
-				float3 B = cross(LightDir, T);
-				float Radius = max(LightColorSpot[L].w, 8.0);
-				uint Idx = DispatchThreadId.x + DispatchThreadId.y * 17 + DispatchThreadId.z * 31;
-				TargetDir = normalize(LightDir + T * ((Hash01(Idx, L * 8 + R) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0))
-					+ B * ((Hash01(Idx, L * 8 + R + 17) - 0.5) * 2.0 * Radius / max(MaxDist, 1.0)));
+				uint Idx = DispatchThreadId.x + DispatchThreadId.y * 17 + DispatchThreadId.z * 31 + L * 13;
+				float2 Disk = float2(Hash01(Idx, R * 2) - 0.5, Hash01(Idx, R * 2 + 1) - 0.5) * 2.0;
+				if (bArea)
+				{
+					float3 T = normalize(cross(AreaFacing, float3(0.004, 1, 0.007)));
+					float3 B = cross(AreaFacing, T);
+					float3 SamplePos = LightPos + (T * Disk.x + B * Disk.y) * Penumbra;
+					TargetDir = normalize(SamplePos - WorldPos);
+					MaxDist = length(SamplePos - WorldPos);
+				}
+				else
+				{
+					float3 T = normalize(cross(LightDir, float3(0.004, 1, 0.007)));
+					float3 B = cross(LightDir, T);
+					TargetDir = normalize(LightDir + (T * Disk.x + B * Disk.y) * (Penumbra / max(MaxDist, 1.0)));
+				}
 			}
+			float OccCm = min(VolumeWorldSize.x / float(OccupancyDim.x), min(VolumeWorldSize.y / float(OccupancyDim.y), VolumeWorldSize.z / float(OccupancyDim.z)));
+			float DimMax = max(max(VolumeDim.x, VolumeDim.y), VolumeDim.z);
+			float BiasCm = max(OccCm * (DimMax < 96.0 ? 3.2 : 1.6), 10.0);
 			float HitDist;
-			if (!DDAHit(WorldPos + TargetDir * 2.0, TargetDir, MaxDist - 2.0, HitDist))
+			if (!DDAHit(WorldPos + TargetDir * BiasCm, TargetDir, max(MaxDist - BiasCm, 1.0), HitDist))
 			{
 				Vis += 1.0;
 			}
 		}
 		Vis /= float(ShadowRays);
+		float LightW = Atten * max(max(LightColorSpot[L].r, LightColorSpot[L].g), LightColorSpot[L].b);
+		LightVisSum += Vis * LightW;
+		LightVisWeight += LightW;
 		if (Vis <= 1e-4)
 		{
 			continue;
@@ -297,6 +382,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	IrradianceSum = clamp(IrradianceSum, 0.0, 16.0);
+	float LightVis = (bBakeLightShadows > 0 && LightVisWeight > 1e-5) ? saturate(LightVisSum / LightVisWeight) : 1.0;
+	LightVis = max(LightVis, 0.4);
 	OutIrradiance[Voxel] = float4(IrradianceSum, 1.0);
-	OutVisibility[Voxel] = float4(DominantDir * 0.5 + 0.5, AO);
+	OutVisibility[Voxel] = float4(LightVis.xxx, AO);
 }

@@ -1,0 +1,289 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+SamplerState PointClampSampler;
+RWTexture2D<float> OutShadow;
+
+float4 LightPosRadius[16];
+float4 LightColorSpot[16];
+float4 LightDirType[16];
+float4x4 ClipToTranslatedWorld;
+float4x4 TranslatedWorldToClip;
+float3 PreViewTranslation;
+float3 CameraWorldPos;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+float2 ViewSize;
+int2 TextureSize;
+uint LightCount;
+float MaxDistance;
+float Thickness;
+Texture2D HistoryShadow;
+SamplerState LinearClampSampler;
+float4x4 PrevTranslatedWorldToClip;
+float3 PrevPreViewTranslation;
+uint bValidHistory;
+
+float3 ReconstructWorldPosition(float2 ViewportUV, float DeviceZ)
+{
+	float2 ClipXY = ViewportUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+bool WorldToViewportUV(float3 WorldPos, out float2 ViewportUV)
+{
+	float4 Clip = mul(float4(WorldPos + PreViewTranslation, 1.0), TranslatedWorldToClip);
+	if (Clip.w < 1e-3)
+	{
+		ViewportUV = 0;
+		return false;
+	}
+	float InvW = rcp(Clip.w);
+	ViewportUV = Clip.xy * InvW * float2(0.5, -0.5) + 0.5;
+	return all(ViewportUV > 0.004) && all(ViewportUV < 0.996);
+}
+
+float2 ViewportToTextureUV(float2 ViewportUV)
+{
+	return (ViewRectMin + ViewportUV * ViewSize) * InvTextureSize;
+}
+
+float IGN(uint2 Pixel)
+{
+	return frac(52.9829189 * frac(0.06711056 * float(Pixel.x) + 0.00583715 * float(Pixel.y)));
+}
+
+float LightWeightAndDir(float3 WorldPos, float3 Normal, uint Index, out float3 L)
+{
+	float Type = LightDirType[Index].w;
+	float Atten = 1.0;
+	if (Type < 1.5)
+	{
+		L = LightDirType[Index].xyz;
+	}
+	else if (Type >= 3.5)
+	{
+		float3 Center = LightPosRadius[Index].xyz;
+		float3 HalfExt = max(LightDirType[Index].xyz, 1.0);
+		float3 Closest = clamp(WorldPos, Center - HalfExt, Center + HalfExt);
+		float3 ToLight = Closest - WorldPos;
+		float Dist = length(ToLight);
+		if (Dist < 1e-3)
+		{
+			L = float3(0, 0, 1);
+			Atten = 1.0;
+		}
+		else
+		{
+			L = ToLight / Dist;
+			float Range = max(LightColorSpot[Index].w, 1.0);
+			float X = saturate(1.0 - Dist / Range);
+			Atten = X * X;
+		}
+	}
+	else
+	{
+		float3 ToLight = LightPosRadius[Index].xyz - WorldPos;
+		float Dist = length(ToLight);
+		L = ToLight / max(Dist, 1e-4);
+		float X = saturate(1.0 - Dist * LightPosRadius[Index].w);
+		Atten = X * X;
+		if (Type > 2.5 && Type < 3.5)
+		{
+			float CosSpot = saturate(dot(L, -LightDirType[Index].xyz));
+			float Outer = LightColorSpot[Index].w;
+			float Spot = saturate((CosSpot - Outer) / max(1e-3, 1.0 - Outer));
+			Atten *= Spot * Spot;
+		}
+	}
+	float NdotL = saturate(dot(Normal, L));
+	float Lum = max(dot(max(LightColorSpot[Index].rgb, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0);
+	float Weight = Atten * NdotL * max(Lum, 0.05);
+	if (Type < 1.5)
+	{
+		Weight *= 3.0;
+	}
+	return Weight;
+}
+
+float SampleHit(float3 WorldPos, float3 L, float T, float Thick, float Bias)
+{
+	float3 SamplePos = WorldPos + L * T;
+	float2 SampleViewport;
+	if (!WorldToViewportUV(SamplePos, SampleViewport))
+	{
+		return 0.0;
+	}
+	float2 SampleTexUV = ViewportToTextureUV(SampleViewport);
+	float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleTexUV, 0).r;
+	if (SampleZ <= 0.0 || SampleZ >= 1.0)
+	{
+		return 0.0;
+	}
+	float3 HitPos = ReconstructWorldPosition(SampleViewport, SampleZ);
+	float Along = dot(HitPos - WorldPos, L);
+	if (Along < Bias)
+	{
+		return 0.0;
+	}
+	float Delta = T - Along;
+	if (Delta > 0.0 && Delta < Thick)
+	{
+		return saturate(1.0 - Delta / Thick);
+	}
+	return 0.0;
+}
+
+float MarchOccluder(float3 WorldPos, float3 L, float MarchDist, float Dither, float ViewDist)
+{
+	// Close-up: 10cm steps and 14cm thickness become concentric rings / sawteeth
+	// on screen. Shrink the march in world space as the camera approaches.
+	// 0 at ~25cm (inspect), 1 at ~3.2m (room view). Inspection must not use 10cm steps.
+	float Close = saturate((ViewDist - 25.0) / 300.0);
+	float Travel = max(min(MarchDist, MaxDistance), 8.0);
+	float Thick = lerp(2.4, max(Thickness, 8.0), Close);
+	float Bias = lerp(0.9, 4.0, Close);
+	float Occ = 0.0;
+	float T = lerp(1.0, 3.0, Close) + Dither * lerp(0.35, 2.2, Close);
+
+	const int NearSteps = 24;
+	float NearStep = lerp(1.6, 10.0, Close);
+	[loop]
+	for (int S = 0; S < NearSteps; S++)
+	{
+		if (T > Travel)
+		{
+			break;
+		}
+		float Hit = SampleHit(WorldPos, L, T, Thick, Bias);
+		if (Hit < 0.0)
+		{
+			break;
+		}
+		Occ = max(Occ, Hit);
+		if (Occ > 0.92)
+		{
+			return 1.0 - Occ;
+		}
+		T += NearStep;
+	}
+
+	float Remaining = max(Travel - T, 0.0);
+	if (Remaining > 1.0)
+	{
+		const int FarSteps = 16;
+		float FarStep = min(max(Remaining / float(FarSteps), lerp(6.0, 10.0, Close)), lerp(12.0, 24.0, Close));
+		int Used = (int)clamp(ceil(Remaining / FarStep), 1, FarSteps);
+		[loop]
+		for (int S = 0; S < Used; S++)
+		{
+			T += FarStep;
+			if (T > Travel)
+			{
+				break;
+			}
+			float Hit = SampleHit(WorldPos, L, T, Thick, Bias);
+			if (Hit < 0.0)
+			{
+				break;
+			}
+			Occ = max(Occ, Hit);
+			if (Occ > 0.92)
+			{
+				return 1.0 - Occ;
+			}
+		}
+	}
+	return 1.0 - Occ;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+	if (any(DispatchThreadId.xy < uint2(ViewRectMin)) || any((float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize >= 1.0))
+	{
+		OutShadow[DispatchThreadId.xy] = 1.0;
+		return;
+	}
+
+	float2 TextureUV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, TextureUV, 0).r;
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0 || LightCount == 0)
+	{
+		OutShadow[DispatchThreadId.xy] = 1.0;
+		return;
+	}
+
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, TextureUV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6)
+	{
+		OutShadow[DispatchThreadId.xy] = 1.0;
+		return;
+	}
+	Normal = normalize(Normal);
+
+	float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
+	float ViewDist = length(ReconstructWorldPosition(ViewportUV, DeviceZ) - CameraWorldPos);
+	float Close = saturate((ViewDist - 25.0) / 300.0);
+	float3 WorldPos = ReconstructWorldPosition(ViewportUV, DeviceZ) + Normal * lerp(0.6, 2.0, Close);
+	float Dither = IGN(DispatchThreadId.xy);
+
+	float VisSum = 0.0;
+	float WeightSum = 0.0;
+	uint Count = min(LightCount, 16u);
+	[loop]
+	for (uint i = 0; i < Count; i++)
+	{
+		float3 L;
+		float Weight = LightWeightAndDir(WorldPos, Normal, i, L);
+		if (Weight < 0.02 || LightDirType[i].w >= 3.5)
+		{
+			continue;
+		}
+		float MarchDist = MaxDistance;
+		if (LightDirType[i].w >= 1.5)
+		{
+			MarchDist = min(MarchDist, length(LightPosRadius[i].xyz - WorldPos));
+		}
+		float Vis = MarchOccluder(WorldPos, L, MarchDist, Dither, ViewDist);
+		VisSum += Vis * Weight;
+		WeightSum += Weight;
+	}
+
+	float Shadow = WeightSum > 1e-4 ? saturate(VisSum / WeightSum) : 1.0;
+	if (bValidHistory > 0)
+	{
+		float4 PrevClip = mul(float4(WorldPos + PrevPreViewTranslation, 1.0), PrevTranslatedWorldToClip);
+		if (PrevClip.w > 1e-3)
+		{
+			float2 PrevViewport = PrevClip.xy / PrevClip.w * float2(0.5, -0.5) + 0.5;
+			if (all(PrevViewport > 0.02) && all(PrevViewport < 0.98))
+			{
+				float2 HistUV = ViewportToTextureUV(PrevViewport);
+				float Hist = saturate(HistoryShadow.SampleLevel(LinearClampSampler, HistUV, 0).r);
+				if (isfinite(Hist))
+				{
+					float2 MotionPx = (PrevViewport - ViewportUV) * ViewSize;
+					float Motion = saturate(length(MotionPx) / 10.0);
+					// Still camera (incl. TAA jitter): keep ~90% history or dither sparkles in the dark.
+					float ToCurrent = lerp(0.08, 0.55, Motion);
+					if (Shadow < Hist)
+					{
+						ToCurrent = lerp(0.12, 0.6, Motion);
+					}
+					Shadow = lerp(Hist, Shadow, ToCurrent);
+				}
+			}
+		}
+	}
+	OutShadow[DispatchThreadId.xy] = Shadow;
+}

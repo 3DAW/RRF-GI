@@ -3,6 +3,7 @@
 #include "RRFGISubsystem.h"
 #include "RRFGIVolume.h"
 #include "RRFGIVolumeComponent.h"
+#include "RRFGIRegionVolume.h"
 #include "Engine/World.h"
 
 void URRFGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -13,6 +14,9 @@ void URRFGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void URRFGISubsystem::Deinitialize()
 {
 	Volumes.Reset();
+	DetailVolumes.Reset();
+	BlockVolumes.Reset();
+	BeaconVolumes.Reset();
 	Super::Deinitialize();
 }
 
@@ -29,6 +33,20 @@ void URRFGISubsystem::RestorePendingVolumes()
 		if (Volume->ResponseField && !Volume->ResponseField->HasGpuData())
 		{
 			Volume->ResponseField->RestoreGpuFromSaved();
+		}
+	}
+
+	for (int32 Index = DetailVolumes.Num() - 1; Index >= 0; --Index)
+	{
+		ARRFGIDetailVolume* Detail = DetailVolumes[Index].Get();
+		if (!Detail)
+		{
+			DetailVolumes.RemoveAtSwap(Index);
+			continue;
+		}
+		if (Detail->ResponseField && !Detail->ResponseField->HasGpuData())
+		{
+			Detail->ResponseField->RestoreGpuFromSaved();
 		}
 	}
 }
@@ -83,6 +101,72 @@ void URRFGISubsystem::UnregisterVolume(ARRFGIVolume* Volume)
 	{
 		return !Existing.IsValid() || Existing.Get() == Volume;
 	});
+}
+
+template <typename T>
+static void RRFGIAddUniqueWeak(TArray<TWeakObjectPtr<T>>& List, T* Item)
+{
+	if (!Item)
+	{
+		return;
+	}
+	for (const TWeakObjectPtr<T>& Existing : List)
+	{
+		if (Existing.Get() == Item)
+		{
+			return;
+		}
+	}
+	List.Add(Item);
+}
+
+void URRFGISubsystem::RegisterRegion(ARRFGIRegionVolume* Region)
+{
+	if (ARRFGIDetailVolume* Detail = Cast<ARRFGIDetailVolume>(Region))
+	{
+		RRFGIAddUniqueWeak(DetailVolumes, Detail);
+		if (Detail->ResponseField)
+		{
+			Detail->ResponseField->RequestGpuRestore();
+		}
+		return;
+	}
+	if (ARRFGIBlockVolume* Block = Cast<ARRFGIBlockVolume>(Region))
+	{
+		RRFGIAddUniqueWeak(BlockVolumes, Block);
+		return;
+	}
+	if (ARRFGIBeaconVolume* Beacon = Cast<ARRFGIBeaconVolume>(Region))
+	{
+		RRFGIAddUniqueWeak(BeaconVolumes, Beacon);
+	}
+}
+
+void URRFGISubsystem::UnregisterRegion(ARRFGIRegionVolume* Region)
+{
+	if (ARRFGIDetailVolume* Detail = Cast<ARRFGIDetailVolume>(Region))
+	{
+		DetailVolumes.RemoveAll([Detail](const TWeakObjectPtr<ARRFGIDetailVolume>& Existing)
+		{
+			return !Existing.IsValid() || Existing.Get() == Detail;
+		});
+		return;
+	}
+	if (ARRFGIBlockVolume* Block = Cast<ARRFGIBlockVolume>(Region))
+	{
+		BlockVolumes.RemoveAll([Block](const TWeakObjectPtr<ARRFGIBlockVolume>& Existing)
+		{
+			return !Existing.IsValid() || Existing.Get() == Block;
+		});
+		return;
+	}
+	if (ARRFGIBeaconVolume* Beacon = Cast<ARRFGIBeaconVolume>(Region))
+	{
+		BeaconVolumes.RemoveAll([Beacon](const TWeakObjectPtr<ARRFGIBeaconVolume>& Existing)
+		{
+			return !Existing.IsValid() || Existing.Get() == Beacon;
+		});
+	}
 }
 
 bool URRFGISubsystem::HasEnabledVolume() const

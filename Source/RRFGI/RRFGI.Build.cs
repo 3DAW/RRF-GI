@@ -35,7 +35,8 @@ public class RRFGI : ModuleRules
 			"Engine",
 			"DeveloperSettings",
 			"MeshDescription",
-			"Landscape"
+			"Landscape",
+			"HeadMountedDisplay"
 		});
 
 		if (Target.bBuildEditor)

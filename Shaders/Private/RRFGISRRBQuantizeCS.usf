@@ -1,0 +1,24 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 4b — per-brick int8 quantization (scale/bias encode).
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint4> BrickHeaders;
+RWByteAddressBuffer PayloadBuffer;
+Texture3D<float4> ResidualTexture;
+uint MaxBricks;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIndex = DispatchThreadId.x;
+	if (BrickIndex >= MaxBricks)
+	{
+		return;
+	}
+	uint4 H = BrickHeaders[BrickIndex];
+	if (H.x == 0u)
+	{
+		return;
+	}
+}

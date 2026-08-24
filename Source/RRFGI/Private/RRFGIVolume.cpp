@@ -2,10 +2,12 @@
 
 #include "RRFGIVolume.h"
 #include "RRFGIVolumeComponent.h"
+#include "RRFGIRegionVolume.h"
 #include "RRFGISubsystem.h"
 #include "Components/BrushComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/Engine.h"
+#include "Engine/World.h"
 #include "Engine/Polys.h"
 #include "Model.h"
 #include "DrawDebugHelpers.h"
@@ -103,9 +105,6 @@ void ARRFGIVolume::PostActorCreated()
 	{
 		ResponseField->EnsureBakeId();
 	}
-#if WITH_EDITOR
-	EnsureDefaultBrush();
-#endif
 }
 
 void ARRFGIVolume::PostDuplicate(EDuplicateMode::Type DuplicateMode)
@@ -113,7 +112,7 @@ void ARRFGIVolume::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 	Super::PostDuplicate(DuplicateMode);
 	if (ResponseField && DuplicateMode != EDuplicateMode::PIE)
 	{
-		ResponseField->AssignNewBakeId();
+		ResponseField->ResetBakeForEditorDuplicate();
 	}
 }
 
@@ -136,6 +135,12 @@ void ARRFGIVolume::PostLoad()
 void ARRFGIVolume::PostRegisterAllComponents()
 {
 	Super::PostRegisterAllComponents();
+
+#if WITH_EDITOR
+	// After T3D paste/duplicate the imported brush is already on the actor. Building a
+	// cube here used to run during PostActorCreated and crash inside csgPrepMovingBrush.
+	EnsureDefaultBrush();
+#endif
 
 	if (URRFGISubsystem* Subsystem = URRFGISubsystem::Get(GetWorld()))
 	{
@@ -213,6 +218,16 @@ void ARRFGIVolume::CaptureFallbackField()
 	if (ResponseField->HasGpuData() && bRefreshRealtimeLightsAfterBake)
 	{
 		ResponseField->RequestRealtimeLightRefresh();
+	}
+
+	TArray<ARRFGIDetailVolume*> Details;
+	RRFGICollectOverlappingDetails(GetWorld(), Box, Details);
+	for (ARRFGIDetailVolume* Detail : Details)
+	{
+		if (Detail)
+		{
+			Detail->CaptureFromParent(*this);
+		}
 	}
 
 	const FIntVector Dims = ResponseField->GetResolution();
@@ -322,13 +337,17 @@ void ARRFGIVolume::RefreshSavedGIFileSize(bool bRefreshDetails)
 
 void ARRFGIVolume::EnsureDefaultBrush()
 {
-	if (Brush && Brush->Polys)
+	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
 	{
 		return;
 	}
 
 	UWorld* World = GetWorld();
-	if (!World)
+	if (!World || World->bIsTearingDown)
+	{
+		return;
+	}
+	if (!GetBrushComponent())
 	{
 		return;
 	}
@@ -337,15 +356,15 @@ void ARRFGIVolume::EnsureDefaultBrush()
 	Brush = NewObject<UModel>(this, NAME_None, VolumeObjectFlags);
 	Brush->Initialize(nullptr, true);
 	Brush->Polys = NewObject<UPolys>(Brush, NAME_None, VolumeObjectFlags);
-	if (UBrushComponent* BrushComp = GetBrushComponent())
-	{
-		BrushComp->Brush = Brush;
-	}
+	GetBrushComponent()->Brush = Brush;
 
 	UCubeBuilder* Builder = NewObject<UCubeBuilder>();
 	BrushBuilder = DuplicateObject<UBrushBuilder>(Builder, this);
 	Builder->Build(World, this);
-	FBSPOps::csgPrepMovingBrush(this);
+	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
+	{
+		FBSPOps::csgPrepMovingBrush(this);
+	}
 }
 
 void ARRFGIVolume::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)

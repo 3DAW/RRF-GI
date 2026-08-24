@@ -64,11 +64,13 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	Normal = normalize(Normal);
 	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
 	float ViewDist = length(WorldPos - CameraWorldPos);
-	float CloseFade = saturate((ViewDist - 16.0) / 40.0);
+	float CloseFade = saturate((ViewDist - 55.0) / 70.0);
 
 	if (CloseFade <= 1e-3)
 	{
-		OutIndirect[DispatchThreadId.xy] = float4(max(Indirect.rgb, 0.0), saturate(Indirect.a));
+		// Do not pass voxel occupancy through as crease AO. Close-up that
+		// double-darkens walls (occupancy umbra + crease from the same Shade).
+		OutIndirect[DispatchThreadId.xy] = float4(max(Indirect.rgb, 0.0), 1.0);
 		return;
 	}
 
@@ -76,8 +78,10 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// Keep soft contact through the room; only taper past ~12m to avoid far ghosting.
 	float DistFade = saturate(1.0 - (ViewDist - 1200.0) / 1800.0);
 	SoftAmt *= lerp(0.4, 1.0, DistFade);
-	float WorldRadius = max(ContactRadius, 8.0) * lerp(1.0, 1.45, SoftAmt);
-	float Noise = Hash12(float2(DispatchThreadId.xy) * 0.73);
+	// Close-up: a large world/pixel radius turns into concentric SSAO rings.
+	float CloseScale = saturate((ViewDist - 55.0) / 280.0);
+	float WorldRadius = max(ContactRadius, 8.0) * lerp(1.0, 1.45, SoftAmt) * lerp(0.32, 1.0, CloseScale);
+	float Noise = frac(52.9829189 * frac(0.06711056 * float(DispatchThreadId.x) + 0.00583715 * float(DispatchThreadId.y)));
 	float Cavity = 0.0;
 	float WeightSum = 0.0;
 
@@ -92,10 +96,19 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		for (int s = 1; s <= Steps; s++)
 		{
 			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(WorldRadius / 160.0));
-			PixelRadius *= lerp(1.0, 2.35, SoftAmt);
+			PixelRadius *= lerp(1.0, 2.35, SoftAmt) * lerp(0.4, 1.0, CloseScale);
 			// Softness jitter spreads samples into a penumbra disc.
-			float Jitter = lerp(0.0, 0.55, SoftAmt) * (Hash12(float2(DispatchThreadId.xy) + float2(d, s) * 17.1) - 0.5);
-			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius * (1.0 + Jitter))), int2(0, 0), TextureSize - 1);
+			float Jitter = lerp(0.0, 0.55, SoftAmt) * lerp(0.25, 1.0, CloseScale) * (Hash12(float2(DispatchThreadId.xy) + float2(d, s) * 17.1) - 0.5);
+			int2 SamplePixel = int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius * (1.0 + Jitter)));
+			float2 SampleViewport = (float2(SamplePixel) + 0.5 - ViewRectMin) * InvViewSize;
+			// Off-screen = no blocker (do not skip: skipping makes the remaining
+			// hits look like a wall and paints a dark camera frame).
+			if (any(SamplePixel < 0) || any(SamplePixel >= TextureSize) ||
+				any(SampleViewport < 0.0) || any(SampleViewport > 1.0))
+			{
+				WeightSum += 1.0;
+				continue;
+			}
 			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
 			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
 			if (SampleZ <= 0.0 || SampleZ >= 1.0)
@@ -136,36 +149,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	ScreenAO = pow(ScreenAO, ContrastExp);
 	ScreenAO = lerp(1.0, ScreenAO, CloseFade);
 	ScreenAO = lerp(ScreenAO, 1.0, lerp(0.08, 0.02, SoftAmt));
-
-	// Extra screen-space AO blur for soft penumbra (depth-aware).
-	if (SoftAmt > 0.05)
-	{
-		float SoftPx = lerp(0.75, 5.0, SoftAmt);
-		float Acc = ScreenAO;
-		float WSum = 1.0;
-		const int2 Offsets[8] = {
-			int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
-			int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
-		};
-		[unroll]
-		for (int t = 0; t < 8; t++)
-		{
-			int2 SamplePixel = clamp(int2(DispatchThreadId.xy) + Offsets[t] * int(round(SoftPx)), int2(0, 0), TextureSize - 1);
-			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
-			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
-			if (SampleZ <= 0.0 || SampleZ >= 1.0)
-			{
-				continue;
-			}
-			float Wz = exp(-abs(SampleZ - DeviceZ) * 2500.0);
-			float NeighborAO = IndirectTexture.SampleLevel(PointClampSampler, SampleUV, 0).a;
-			// Blend toward a mild average so edges lose hardness.
-			float Tap = lerp(ScreenAO, NeighborAO, 0.35);
-			Acc += Tap * Wz;
-			WSum += Wz;
-		}
-		ScreenAO = Acc / max(WSum, 1e-4);
-	}
 
 	float CombinedAO = ScreenAO;
 	float3 Result = max(Indirect.rgb, 0.0);

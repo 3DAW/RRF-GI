@@ -99,7 +99,7 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "1", ClampMax = "16"))
 	int32 MaxDynamicLights = 16;
 
-	/** Screen-space GI (SM5 compute, no RT cores). Adds nearby visible bounce on top of the baked field. Off by default — it can ghost while moving. */
+	/** Screen-space GI (SM5 compute, no RT cores). Adds nearby visible bounce. Off by default — it grains and ghosts while the camera moves. */
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
 	bool bScreenSpaceGI = false;
 
@@ -110,6 +110,10 @@ public:
 	/** How far screen-space rays travel, in centimeters. */
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime", meta = (ClampMin = "40.0", ClampMax = "600.0", EditCondition = "bScreenSpaceGI"))
 	float ScreenSpaceGIDistance = 260.0f;
+
+	/** Depth-buffer shadows toward scene lights when Unreal shadow maps are off (Lowest). No extra voxels. */
+	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
+	bool bScreenSpaceShadows = true;
 
 	UPROPERTY(EditAnywhere, Config, Category = "RRF-GI|Runtime")
 	bool bUseSkyLight = true;

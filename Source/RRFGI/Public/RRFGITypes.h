@@ -88,7 +88,7 @@ enum class ERRFGIBakeDevice : uint8
 UENUM(BlueprintType)
 enum class ERRFGIBakeQuality : uint8
 {
-	Fast UMETA(DisplayName = "Fast (8 rays)"),
+	Fast UMETA(DisplayName = "Fast (16 rays)"),
 	Balanced UMETA(DisplayName = "Balanced (16 rays)"),
 	Quality UMETA(DisplayName = "Quality (32 rays)"),
 	Ultra UMETA(DisplayName = "Ultra (48 rays)")
@@ -115,10 +115,22 @@ enum class ERRFGIDenoisePreset : uint8
 };
 
 #ifndef RRFGI_MAX_BAKE_RESOLUTION
-#define RRFGI_MAX_BAKE_RESOLUTION 2048
+#define RRFGI_MAX_BAKE_RESOLUTION 160
 #endif
 #ifndef RRFGI_MAX_GPU_VOLUME_DIM
-#define RRFGI_MAX_GPU_VOLUME_DIM 512
+#define RRFGI_MAX_GPU_VOLUME_DIM 160
+#endif
+#ifndef RRFGI_MAX_OCCUPANCY_DIM
+#define RRFGI_MAX_OCCUPANCY_DIM 256
+#endif
+#ifndef RRFGI_MAX_DETAIL_VOLUMES
+#define RRFGI_MAX_DETAIL_VOLUMES 4
+#endif
+#ifndef RRFGI_MAX_BLOCK_VOLUMES
+#define RRFGI_MAX_BLOCK_VOLUMES 8
+#endif
+#ifndef RRFGI_REGION_FADE_CM
+#define RRFGI_REGION_FADE_CM 200.0f
 #endif
 
 inline int32 RRFGIRequestedBakeDim(int32 Resolution)
@@ -136,19 +148,25 @@ inline int32 RRFGIGpuVolumeDimForWorld(int32 Resolution, float VolumeMaxCm)
 {
 	const int32 Requested = RRFGIGpuVolumeDim(Resolution);
 	int32 Cap = RRFGI_MAX_GPU_VOLUME_DIM;
-	if (VolumeMaxCm > 3200.0f)
+	if (VolumeMaxCm > 2000.0f)
 	{
-		Cap = 160;
-	}
-	else if (VolumeMaxCm > 2000.0f)
-	{
-		Cap = 192;
+		Cap = 96;
 	}
 	else if (VolumeMaxCm > 1200.0f)
 	{
-		Cap = 256;
+		Cap = 128;
 	}
 	return FMath::Min(Requested, Cap);
+}
+
+/** The GPU field is always Dim^3, mapped onto the brush AABB. Large rooms cap so capture stays interactive. */
+inline int32 RRFGIGpuVolumeDimForWorldBox(int32 Resolution, const FVector& VolumeSize)
+{
+	const float MaxCm = FMath::Max3(
+		FMath::Abs(static_cast<float>(VolumeSize.X)),
+		FMath::Abs(static_cast<float>(VolumeSize.Y)),
+		FMath::Abs(static_cast<float>(VolumeSize.Z)));
+	return RRFGIGpuVolumeDimForWorld(RRFGIGpuVolumeDim(Resolution), MaxCm);
 }
 
 UENUM(BlueprintType)
@@ -233,6 +251,15 @@ struct RRFGI_API FRRFGIAmbientSettings
 	float ShadowFill = 0.8f;
 };
 
+UENUM(BlueprintType)
+enum class ERRFGIShadowMode : uint8
+{
+	/** Per-view depth march every frame. Sharp furniture contact, but can ring and show the frame edge up close. Cheap (~0.3–1 ms). */
+	RealtimeScreenSpace UMETA(DisplayName = "Realtime (Screen Space)"),
+	/** Occupancy shadows from the last capture. No screen-space rays, no swimming. Recapture when lights move. */
+	CachedWorldSpace UMETA(DisplayName = "Cached (Update On Light Move)")
+};
+
 USTRUCT(BlueprintType)
 struct RRFGI_API FRRFGIContactSettings
 {
@@ -307,8 +334,8 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(VisibleAnywhere, Category = "RRF-GI|Bake", meta = (DisplayName = "Saved File Size"))
 	FString SavedFileSize = TEXT("Not stored");
 
-	/** Voxel grid size along each axis. Large levels cap automatically (~20 cm cells) so GI stays smooth and files stay small. 512 is only for small interiors. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "8", ClampMax = "2048"))
+	/** Voxel grid quality. 2048 is max quality. The GPU grid is capped so Store GI stays under 100 MB (same as before). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "8", ClampMax = "2048", UIMin = "8", UIMax = "2048"))
 	int32 Resolution = 64;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
@@ -337,9 +364,13 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	bool bSoftAreaShadows = true;
 
-	/** Trace extra shadow rays toward lights when capturing, so bounced lighting darkens in shadow. Does not replace Unreal shadow maps. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
+	/** Trace occupancy toward lights when capturing. Stores a soft shadow mask you can apply to unshadowed realtime lights (floor / wall shadows without Unreal shadow maps). Recapture to apply. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (DisplayName = "Bake Light Shadows"))
 	bool bBakeLightShadows = true;
+
+	/** Extra penumbra radius in cm for baked shadows. Larger = blurrier furniture shadows. Recapture to apply. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "4.0", ClampMax = "120.0", UIMin = "4.0", UIMax = "120.0", DisplayName = "Shadow Softness (cm)", EditCondition = "bBakeLightShadows"))
+	float BakedShadowSoftnessCm = 28.0f;
 
 	/** Skip empty air and solids. Only voxels near geometry are traced. Faster, less leak. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")

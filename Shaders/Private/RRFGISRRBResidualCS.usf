@@ -1,0 +1,24 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 1 — fixed-size residual field (GPU-only, no atomics).
+
+#include "/Engine/Public/Platform.ush"
+
+RWTexture3D<float4> ResidualTexture;
+uint GridDim;
+float SyntheticPhase;
+float MaxResidual;
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(GridDim, GridDim, GridDim)))
+	{
+		return;
+	}
+	float3 UVW = (float3(DispatchThreadId) + 0.5) / float(GridDim);
+	float3 BaseGI = UVW * 0.35;
+	float3 ReferenceGI = BaseGI + sin(UVW * 6.2831853 + SyntheticPhase) * 0.12;
+	float3 Residual = clamp(ReferenceGI - BaseGI, -MaxResidual, MaxResidual);
+	float Valid = 1.0;
+	ResidualTexture[DispatchThreadId] = float4(Residual, Valid);
+}

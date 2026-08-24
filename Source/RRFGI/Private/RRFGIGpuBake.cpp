@@ -2,7 +2,11 @@
 
 #include "RRFGIGpuBake.h"
 #include "RRFGIShaders.h"
+#include "RRFGIVolume.h"
+#include "RRFGIRegionVolume.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/Actor.h"
 #include "Engine/StaticMesh.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -39,17 +43,30 @@ namespace
 {
 	int32 GpuSampleCount(const FRRFGIBakeSettings& Settings)
 	{
+		int32 Count = 16;
 		if (Settings.MonteCarloSamples >= 8)
 		{
-			return FMath::Clamp(Settings.MonteCarloSamples, 8, 64);
+			Count = FMath::Clamp(Settings.MonteCarloSamples, 8, 64);
 		}
-		switch (Settings.Quality)
+		else
 		{
-		case ERRFGIBakeQuality::Fast: return 8;
-		case ERRFGIBakeQuality::Quality: return 32;
-		case ERRFGIBakeQuality::Ultra: return 48;
-		default: return 16;
+			switch (Settings.Quality)
+			{
+			case ERRFGIBakeQuality::Fast: Count = 16; break;
+			case ERRFGIBakeQuality::Quality: Count = 24; break;
+			case ERRFGIBakeQuality::Ultra: Count = 32; break;
+			default: Count = 16; break;
+			}
 		}
+		if (Settings.Resolution >= 256)
+		{
+			Count = FMath::Max(Count, 24);
+		}
+		if (Settings.Resolution >= 1024)
+		{
+			Count = FMath::Max(Count, 32);
+		}
+		return Count;
 	}
 
 	void AddVolumeFilterPasses(
@@ -142,16 +159,24 @@ namespace
 		}
 
 		const FStaticMeshRenderData* RenderData = Mesh->GetRenderData();
+		int32 Fallback = INDEX_NONE;
 		for (int32 LodIndex = RenderData->LODResources.Num() - 1; LodIndex >= 0; --LodIndex)
 		{
 			const FStaticMeshLODResources& LOD = RenderData->LODResources[LodIndex];
-			if (LOD.VertexBuffers.PositionVertexBuffer.GetNumVertices() >= 3
-				&& LOD.IndexBuffer.GetNumIndices() >= 3)
+			const int32 VertCount = static_cast<int32>(LOD.VertexBuffers.PositionVertexBuffer.GetNumVertices());
+			const int32 IndexCount = LOD.IndexBuffer.GetNumIndices();
+			if (VertCount < 3 || IndexCount < 3)
+			{
+				continue;
+			}
+			Fallback = LodIndex;
+			// Skip stub LODs that drop table legs / TV stands.
+			if (IndexCount / 3 >= 32)
 			{
 				return LodIndex;
 			}
 		}
-		return INDEX_NONE;
+		return Fallback;
 	}
 
 	void AppendFromRenderLOD(
@@ -265,15 +290,19 @@ namespace
 			const float MeshCm = static_cast<float>(WorldMeshBox.GetSize().GetMax());
 			const float VolumeCm = static_cast<float>(WorldBounds.GetSize().GetMax());
 			const int32 Budget = FMath::Clamp(
-				FMath::RoundToInt((MeshCm / FMath::Max(VolumeCm, 1.0f)) * 80000.0f),
-				48,
-				8000);
+				FMath::RoundToInt((MeshCm / FMath::Max(VolumeCm, 1.0f)) * 120000.0f),
+				200,
+				16000);
 			const int32 Stride = FMath::Max(1, TriangleCount / Budget);
 			AppendFromRenderLOD(Vertices, Mesh, Transform, WorldBounds, MaxVertices, LodIndex, Stride);
 		}
 		if (Vertices.Num() == CountBefore)
 		{
-			AppendBoundsBox(Vertices, WorldMeshBox, WorldBounds, MaxVertices);
+			const float MeshCm = static_cast<float>(WorldMeshBox.GetSize().GetMax());
+			if (MeshCm <= 100.0f)
+			{
+				AppendBoundsBox(Vertices, WorldMeshBox, WorldBounds, MaxVertices);
+			}
 		}
 	}
 
@@ -440,7 +469,8 @@ bool RRFGIRunGpuBake(
 	const FLinearColor& SkyColor,
 	FTextureRHIRef& OutIrradianceRHI,
 	FTextureRHIRef& OutVisibilityRHI,
-	const FVector3f& BounceStrength)
+	const FVector3f& BounceStrength,
+	const TArray<FBox>& BlockBoxes)
 {
 	if (!World || !Lights)
 	{
@@ -448,16 +478,34 @@ bool RRFGIRunGpuBake(
 	}
 
 	const int32 RequestedDim = RRFGIRequestedBakeDim(Settings.Resolution);
-	const float VolumeMaxCm = static_cast<float>(WorldBounds.GetSize().GetMax());
-	const int32 Dim = RRFGIGpuVolumeDimForWorld(RequestedDim, VolumeMaxCm);
-	const int32 OccDim = FMath::Clamp(Dim <= 128 ? Dim * 2 : Dim, Dim, RRFGI_MAX_GPU_VOLUME_DIM);
-	if (RequestedDim != Dim)
+	const FVector VolumeSizeCm = WorldBounds.GetSize();
+	const int32 Dim = RRFGIGpuVolumeDimForWorldBox(RequestedDim, VolumeSizeCm);
+	const int32 OccDim = FMath::Clamp(Dim * 2, Dim, RRFGI_MAX_OCCUPANCY_DIM);
 	{
-		UE_LOG(LogRRFGIGpuBake, Warning,
-			TEXT("RRF-GI bake resolution %d using %d^3 (%.0f cm cells). Large volumes stay coarse so lighting interpolates instead of painting occupancy cubes."),
-			RequestedDim, Dim, VolumeMaxCm / FMath::Max(Dim, 1));
+		const float CellX = static_cast<float>(VolumeSizeCm.X) / FMath::Max(Dim, 1);
+		const float CellY = static_cast<float>(VolumeSizeCm.Y) / FMath::Max(Dim, 1);
+		const float CellZ = static_cast<float>(VolumeSizeCm.Z) / FMath::Max(Dim, 1);
+		UE_LOG(LogRRFGIGpuBake, Display,
+			TEXT("RRF-GI bake grid %d^3 over %.0fx%.0fx%.0f cm (cells %.0f x %.0f x %.0f cm)."),
+			Dim, VolumeSizeCm.X, VolumeSizeCm.Y, VolumeSizeCm.Z, CellX, CellY, CellZ);
+		if (RequestedDim != Dim)
+		{
+			UE_LOG(LogRRFGIGpuBake, Display,
+				TEXT("RRF-GI bake resolution %d using %d^3 so Store GI stays under 100 MB."),
+				Settings.Resolution, Dim);
+		}
 	}
-	const int32 SampleCount = GpuSampleCount(Settings);
+	int32 SampleCount = GpuSampleCount(Settings);
+	if (Dim >= 192)
+	{
+		SampleCount = FMath::Min(SampleCount, 12);
+	}
+	else if (Dim >= 128)
+	{
+		SampleCount = FMath::Min(SampleCount, 16);
+	}
+	const int32 BounceIters = Dim >= 128 ? 1 : 2;
+	const int32 PropIters = Dim >= 128 ? 2 : 4;
 	const int32 MaxVertices = 120000 * 3;
 
 	FScopedSlowTask Slow(4.0f, NSLOCTEXT("RRFGI", "GpuBake", "RRF-GI GPU bake"));
@@ -467,25 +515,21 @@ bool RRFGIRunGpuBake(
 	TArray<FVector4f> Vertices;
 	Vertices.Reserve(FMath::Min(MaxVertices, 120000));
 
-	int32 VisitedComponents = 0;
-	for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
+	int32 VisitedActors = 0;
+	for (TActorIterator<AActor> It(World); It; ++It)
 	{
-		UStaticMeshComponent* Component = *It;
-		if (!Component || !Component->IsRegistered() || Component->GetWorld() != World || !Component->IsVisible())
+		AActor* Actor = *It;
+		if (!Actor || Actor == IgnoreActor)
 		{
 			continue;
 		}
-		if (IgnoreActor && Component->GetOwner() == IgnoreActor)
+		if (Actor->IsA<ARRFGIVolume>() || Actor->IsA<ARRFGIRegionVolume>())
 		{
 			continue;
-		}
-		if (Vertices.Num() >= MaxVertices)
-		{
-			break;
 		}
 
-		++VisitedComponents;
-		if ((VisitedComponents & 15) == 0)
+		++VisitedActors;
+		if ((VisitedActors & 7) == 0)
 		{
 			Slow.EnterProgressFrame(0.0f);
 			if (Slow.ShouldCancel())
@@ -495,25 +539,83 @@ bool RRFGIRunGpuBake(
 			}
 		}
 
-		if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Component))
+		const FBox ActorBox = Actor->GetComponentsBoundingBox(true);
+		if (!ActorBox.Intersect(WorldBounds))
 		{
-			const int32 InstanceCount = ISM->GetInstanceCount();
-			const int32 MaxInstances = 64;
-			const int32 InstanceStride = FMath::Max(1, InstanceCount / MaxInstances);
-			for (int32 InstanceIndex = 0; InstanceIndex < InstanceCount && Vertices.Num() < MaxVertices; InstanceIndex += InstanceStride)
+			continue;
+		}
+
+		TInlineComponentArray<UStaticMeshComponent*> MeshComponents;
+		Actor->GetComponents(MeshComponents);
+		for (UStaticMeshComponent* Component : MeshComponents)
+		{
+			if (!Component || !Component->IsRegistered() || !Component->IsVisible())
 			{
-				FTransform InstanceTransform;
-				ISM->GetInstanceTransform(InstanceIndex, InstanceTransform, true);
-				AppendTransformedMesh(Vertices, ISM->GetStaticMesh(), InstanceTransform, WorldBounds, MaxVertices);
+				continue;
+			}
+			if (Vertices.Num() >= MaxVertices)
+			{
+				break;
+			}
+			if (!Component->Bounds.GetBox().Intersect(WorldBounds))
+			{
+				continue;
+			}
+
+			if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Component))
+			{
+				const int32 InstanceCount = ISM->GetInstanceCount();
+				const int32 MaxInstances = 64;
+				const int32 InstanceStride = FMath::Max(1, InstanceCount / MaxInstances);
+				for (int32 InstanceIndex = 0; InstanceIndex < InstanceCount && Vertices.Num() < MaxVertices; InstanceIndex += InstanceStride)
+				{
+					FTransform InstanceTransform;
+					ISM->GetInstanceTransform(InstanceIndex, InstanceTransform, true);
+					AppendTransformedMesh(Vertices, ISM->GetStaticMesh(), InstanceTransform, WorldBounds, MaxVertices);
+				}
+			}
+			else
+			{
+				AppendTransformedMesh(Vertices, Component->GetStaticMesh(), Component->GetComponentTransform(), WorldBounds, MaxVertices);
 			}
 		}
-		else
+		if (Vertices.Num() >= MaxVertices)
 		{
-			AppendTransformedMesh(Vertices, Component->GetStaticMesh(), Component->GetComponentTransform(), WorldBounds, MaxVertices);
+			break;
 		}
 	}
 
 	AppendLandscape(Vertices, World, WorldBounds, OccDim, MaxVertices);
+
+	if (BlockBoxes.Num() > 0)
+	{
+		auto PointInBlocks = [&BlockBoxes](const FVector4f& P)
+		{
+			const FVector WorldP(P.X, P.Y, P.Z);
+			for (const FBox& Box : BlockBoxes)
+			{
+				if (Box.IsInsideOrOn(WorldP))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+
+		TArray<FVector4f> Kept;
+		Kept.Reserve(Vertices.Num());
+		for (int32 i = 0; i + 2 < Vertices.Num(); i += 3)
+		{
+			if (PointInBlocks(Vertices[i]) && PointInBlocks(Vertices[i + 1]) && PointInBlocks(Vertices[i + 2]))
+			{
+				continue;
+			}
+			Kept.Add(Vertices[i]);
+			Kept.Add(Vertices[i + 1]);
+			Kept.Add(Vertices[i + 2]);
+		}
+		Vertices = MoveTemp(Kept);
+	}
 
 	const uint32 TriangleCount = static_cast<uint32>(Vertices.Num() / 3);
 	if (Vertices.Num() >= MaxVertices)
@@ -548,13 +650,40 @@ bool RRFGIRunGpuBake(
 	{
 		Packed[i] = (i < PackedCount) ? Lights[i] : FRRFGIPackedLight();
 	}
+	TStaticArray<FVector4f, RRFGI_MAX_BLOCK_VOLUMES> PackedBlockMin;
+	TStaticArray<FVector4f, RRFGI_MAX_BLOCK_VOLUMES> PackedBlockMax;
+	const int32 PackedBlockCount = FMath::Clamp(BlockBoxes.Num(), 0, RRFGI_MAX_BLOCK_VOLUMES);
+	for (int32 i = 0; i < RRFGI_MAX_BLOCK_VOLUMES; ++i)
+	{
+		if (i < PackedBlockCount)
+		{
+			PackedBlockMin[i] = FVector4f(FVector3f(BlockBoxes[i].Min), 0.0f);
+			PackedBlockMax[i] = FVector4f(FVector3f(BlockBoxes[i].Max), 0.0f);
+		}
+		else
+		{
+			PackedBlockMin[i] = FVector4f::Zero();
+			PackedBlockMax[i] = FVector4f::Zero();
+		}
+	}
 	const FVector3f VolumeMin(WorldBounds.Min);
 	const FVector3f VolumeSize(WorldBounds.Max - WorldBounds.Min);
 	const FVector3f Sky(SkyColor.R, SkyColor.G, SkyColor.B);
 
 	Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "GpuBakeDispatch", "Dispatching GPU voxelize + bounce..."));
+	{
+		const TShaderMapRef<FRRFGIVoxelizeCS> VoxelizeCS(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		const TShaderMapRef<FRRFGIOccupancyMaskCS> MaskCS(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		const TShaderMapRef<FRRFGIGpuBakeCS> BakeCS(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		if (!VoxelizeCS.IsValid() || !BakeCS.IsValid())
+		{
+			UE_LOG(LogRRFGIGpuBake, Error, TEXT("RRF-GI GPU bake shaders are not ready."));
+			return false;
+		}
+		(void)MaskCS;
+	}
 	ENQUEUE_RENDER_COMMAND(RRFGIGpuBake)(
-		[Result, Done, VerticesCopy = MoveTemp(VerticesCopy), Packed, PackedCount, VolumeMin, VolumeSize, Sky, Dim, OccDim, SampleCount, Settings, TriangleCount, BounceStrength]
+		[Result, Done, VerticesCopy = MoveTemp(VerticesCopy), Packed, PackedCount, PackedBlockMin, PackedBlockMax, PackedBlockCount, VolumeMin, VolumeSize, Sky, Dim, OccDim, SampleCount, BounceIters, PropIters, Settings, TriangleCount, BounceStrength]
 		(FRHICommandListImmediate& RHICmdList) mutable
 		{
 			FRDGBuilder GraphBuilder(RHICmdList);
@@ -586,6 +715,28 @@ bool RRFGIRunGpuBake(
 					ComputeShader,
 					Parameters,
 					FComputeShaderUtils::GetGroupCount(static_cast<int32>(TriangleCount), 64));
+			}
+
+			if (PackedBlockCount > 0)
+			{
+				FRRFGIOccupancyMaskCS::FParameters* MaskParams = GraphBuilder.AllocParameters<FRRFGIOccupancyMaskCS::FParameters>();
+				MaskParams->Occupancy = OccupancyUAV;
+				MaskParams->VolumeWorldMin = VolumeMin;
+				MaskParams->VolumeWorldSize = FVector3f(FMath::Max(VolumeSize.X, 1.0f), FMath::Max(VolumeSize.Y, 1.0f), FMath::Max(VolumeSize.Z, 1.0f));
+				MaskParams->OccupancyDim = FIntVector(OccDim, OccDim, OccDim);
+				MaskParams->BlockCount = static_cast<uint32>(PackedBlockCount);
+				for (int32 i = 0; i < RRFGI_MAX_BLOCK_VOLUMES; ++i)
+				{
+					MaskParams->BlockMin[i] = PackedBlockMin[i];
+					MaskParams->BlockMax[i] = PackedBlockMax[i];
+				}
+				TShaderMapRef<FRRFGIOccupancyMaskCS> MaskShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+				FComputeShaderUtils::AddPass(
+					GraphBuilder,
+					RDG_EVENT_NAME("RRFGI.OccupancyMask"),
+					MaskShader,
+					MaskParams,
+					FComputeShaderUtils::GetGroupCount(FIntVector(OccDim, OccDim, OccDim), FIntVector(4, 4, 4)));
 			}
 
 			TCHAR IrrDebugName[64];
@@ -640,6 +791,7 @@ bool RRFGIRunGpuBake(
 				Parameters->ShellCm = FMath::Clamp(Settings.SurfaceShellCm, 8.0f, 200.0f);
 				Parameters->AOContrast = FMath::Clamp(Settings.AOContrast, 0.5f, 3.0f);
 				Parameters->AOFalloff = FMath::Clamp(Settings.AOFalloff, 0.25f, 4.0f);
+				Parameters->ShadowSoftnessCm = FMath::Clamp(Settings.BakedShadowSoftnessCm, 4.0f, 120.0f);
 
 				TShaderMapRef<FRRFGIGpuBakeCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 				FIntVector GroupCount(
@@ -684,7 +836,7 @@ bool RRFGIRunGpuBake(
 
 				if (BounceShader.IsValid())
 				{
-					for (int32 BounceIter = 0; BounceIter < 3; ++BounceIter)
+					for (int32 BounceIter = 0; BounceIter < BounceIters; ++BounceIter)
 					{
 						FRRFGIGpuBounceCS::FParameters* BounceParams = GraphBuilder.AllocParameters<FRRFGIGpuBounceCS::FParameters>();
 						BounceParams->Occupancy = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OccupancyBuffer));
@@ -711,7 +863,7 @@ bool RRFGIRunGpuBake(
 							GroupCount);
 						AddCopyTexturePass(GraphBuilder, IrradianceRDG, AccRDG);
 					}
-					UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI 3-bounce gather: %.0f cm rays, %d samples."), BounceRayCm, BounceSamples);
+					UE_LOG(LogRRFGIGpuBake, Display, TEXT("RRF-GI %d-bounce gather: %.0f cm rays, %d samples."), BounceIters, BounceRayCm, BounceSamples);
 				}
 				else
 				{
@@ -721,7 +873,7 @@ bool RRFGIRunGpuBake(
 
 				if (PropagateShader.IsValid())
 				{
-					for (int32 PropIter = 0; PropIter < 10; ++PropIter)
+					for (int32 PropIter = 0; PropIter < PropIters; ++PropIter)
 					{
 						AddCopyTexturePass(GraphBuilder, IrradianceRDG, PropRDG);
 						FRRFGIGpuPropagateCS::FParameters* PropParams = GraphBuilder.AllocParameters<FRRFGIGpuPropagateCS::FParameters>();
@@ -877,13 +1029,21 @@ bool RRFGIPackDenseBake(
 	TArray<uint8>& OutBlob)
 {
 	OutBlob.Reset();
-	const int32 VoxelCount = Dim * Dim * Dim;
-	if (Dim < 8 || Irradiance.Num() != VoxelCount || Visibility.Num() != VoxelCount)
+	if (!RRFGIDenseStoreFits(Dim))
+	{
+		UE_LOG(LogRRFGIGpuBake, Error,
+			TEXT("RRF-GI cannot pack %d^3 into the level (too large). Recapture at 64-128."),
+			Dim);
+		return false;
+	}
+	const int64 VoxelCount64 = static_cast<int64>(Dim) * Dim * Dim;
+	const int32 VoxelCount = static_cast<int32>(VoxelCount64);
+	if (Irradiance.Num() != VoxelCount || Visibility.Num() != VoxelCount)
 	{
 		return false;
 	}
 
-	const int32 UncompressedBytes = VoxelCount * 2 * static_cast<int32>(sizeof(FFloat16Color));
+	const int32 UncompressedBytes = static_cast<int32>(VoxelCount64 * 2 * static_cast<int64>(sizeof(FFloat16Color)));
 	TArray<uint8> Raw;
 	Raw.SetNumUninitialized(UncompressedBytes);
 	FMemory::Memcpy(Raw.GetData(), Irradiance.GetData(), VoxelCount * sizeof(FFloat16Color));
@@ -913,6 +1073,15 @@ bool RRFGIPackDenseBake(
 	const uint32 Sizes[2] = { static_cast<uint32>(UncompressedBytes), static_cast<uint32>(PackedBytes) };
 	FMemory::Memcpy(OutBlob.GetData() + RRFGIBakeHeaderV3Bytes, Sizes, sizeof(Sizes));
 	FMemory::Memcpy(OutBlob.GetData() + RRFGIBakeDenseHeaderBytes, Packed.GetData(), PackedBytes);
+
+	if (OutBlob.Num() > RRFGIMaxStoreBytes)
+	{
+		UE_LOG(LogRRFGIGpuBake, Error,
+			TEXT("RRF-GI refused to store %d^3 (%.2f MB). Files stay under 100 MB."),
+			Dim, OutBlob.Num() / (1024.0f * 1024.0f));
+		OutBlob.Reset();
+		return false;
+	}
 
 	UE_LOG(LogRRFGIGpuBake, Display,
 		TEXT("RRF-GI packed dense %d^3 volume (%.2f MB) into the level actor."),
@@ -979,13 +1148,19 @@ bool RRFGIReadbackDenseVolume(
 {
 	OutIrradiance.Reset();
 	OutVisibility.Reset();
-	if (!IrradianceRHI.IsValid() || !VisibilityRHI.IsValid() || Dim < 8)
+	if (!IrradianceRHI.IsValid() || !VisibilityRHI.IsValid() || !RRFGIDenseStoreFits(Dim))
 	{
+		if (Dim >= 8)
+		{
+			UE_LOG(LogRRFGIGpuBake, Error,
+				TEXT("RRF-GI cannot copy %d^3 from GPU (too large to store). Recapture at 64-128."),
+				Dim);
+		}
 		return false;
 	}
 
 	const int32 VoxelCount = Dim * Dim * Dim;
-	const uint32 PackedBytes = static_cast<uint32>(VoxelCount * 2 * 8);
+	const uint32 PackedBytes = static_cast<uint32>(static_cast<int64>(VoxelCount) * 2 * 8);
 	TSharedPtr<FRHIGPUBufferReadback> Readback = MakeShared<FRHIGPUBufferReadback>(TEXT("RRFGI.DenseDump"));
 	TSharedRef<int32> bDispatched = MakeShared<int32>(0);
 

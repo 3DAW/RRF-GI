@@ -2,6 +2,7 @@
 
 #include "RRFGIVolumeComponent.h"
 #include "RRFGIVolume.h"
+#include "RRFGIRegionVolume.h"
 #include "RRFGISceneLights.h"
 #include "RRFGIGpuBake.h"
 #include "RRFGISettings.h"
@@ -54,7 +55,7 @@ namespace RRFGIBake
 
 		switch (Settings.Quality)
 		{
-		case ERRFGIBakeQuality::Fast: return 8;
+		case ERRFGIBakeQuality::Fast: return 16;
 		case ERRFGIBakeQuality::Quality: return 32;
 		case ERRFGIBakeQuality::Ultra: return 48;
 		default: return 16;
@@ -236,7 +237,7 @@ void URRFGIVolumeComponent::RequestRealtimeLightRefresh()
 	{
 		if (TSharedPtr<FRRFGIViewExtension, ESPMode::ThreadSafe> Ext = FRRFGIModule::Get().GetViewExtension())
 		{
-			Ext->BeginPostBakeWarmup(3);
+			Ext->BeginPostBakeWarmup(48);
 		}
 	}
 }
@@ -409,13 +410,32 @@ void URRFGIVolumeComponent::AssignNewBakeId()
 	MarkOwnerDirty();
 }
 
+void URRFGIVolumeComponent::ResetBakeForEditorDuplicate()
+{
+	if (HasAnyFlags(RF_ClassDefaultObject))
+	{
+		return;
+	}
+	AssignNewBakeId();
+	SavedBakeBlob.Reset();
+	SavedVoxels.Reset();
+	BakePreview.Reset();
+	CapturedWorldBounds = FBox(ForceInit);
+	ReleaseGpuData();
+	ReleaseBakeBulk();
+	bHasCustomBakePayload = 0;
+	bHasStoredLook = false;
+	bAppliedStoredLook = false;
+	BakeSerial = 0;
+	bLoggedMissingBake = false;
+}
+
 void URRFGIVolumeComponent::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 {
 	Super::PostDuplicate(DuplicateMode);
-	ReleaseBakeBulk();
 	if (DuplicateMode != EDuplicateMode::PIE)
 	{
-		AssignNewBakeId();
+		ResetBakeForEditorDuplicate();
 	}
 }
 
@@ -423,7 +443,7 @@ void URRFGIVolumeComponent::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 void URRFGIVolumeComponent::PostEditImport()
 {
 	Super::PostEditImport();
-	AssignNewBakeId();
+	ResetBakeForEditorDuplicate();
 }
 #endif
 
@@ -642,6 +662,7 @@ void URRFGIVolumeComponent::PreSave(FObjectPreSaveContext ObjectSaveContext)
 void URRFGIVolumeComponent::Serialize(FArchive& Ar)
 {
 	const bool bPersistent = Ar.IsPersistent() && !Ar.IsTransacting();
+	const bool bDuplicateAr = Ar.HasAnyPortFlags(PPF_Duplicate);
 
 	// Save As loads the destination umap while we write. Extra bytes after Super::Serialize
 	// (FByteBulkData, sidecar, raw payload) make UE 5.8 assert:
@@ -654,7 +675,7 @@ void URRFGIVolumeComponent::Serialize(FArchive& Ar)
 	}
 
 	int64 ScriptAbsEnd = INDEX_NONE;
-	if (Ar.IsLoading() && bPersistent)
+	if (Ar.IsLoading() && bPersistent && !bDuplicateAr)
 	{
 		FLinkerLoad* Linker = static_cast<FLinkerLoad*>(GetLinker());
 		if (!Linker)
@@ -685,7 +706,7 @@ void URRFGIVolumeComponent::Serialize(FArchive& Ar)
 		Super::Serialize(Ar);
 	}
 
-	if (!Ar.IsLoading() || !bPersistent)
+	if (!Ar.IsLoading() || !bPersistent || bDuplicateAr)
 	{
 		return;
 	}
@@ -803,26 +824,33 @@ bool URRFGIVolumeComponent::UnpackSavedBakeBlob()
 
 void URRFGIVolumeComponent::CaptureSettingsFromOwner()
 {
-	ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
-	if (!Volume)
+	if (ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner()))
 	{
+		StoredLook.Bake = Volume->BakeSettings;
+		StoredLook.Contact = Volume->Contact;
+		StoredLook.Ambient = Volume->Ambient;
+		StoredLook.Bounce = Volume->Bounce;
+		StoredLook.Ambient.HDRI = nullptr;
+		StoredLook.AmbientHDRI = Volume->Ambient.HDRI ? FSoftObjectPath(Volume->Ambient.HDRI.Get()) : FSoftObjectPath();
+		StoredLook.IntensityScale = Volume->IntensityScale;
+		StoredLook.FilterStrength = Volume->FilterStrength;
+		StoredLook.bEnabled = Volume->bEnabled;
+		StoredLook.bShowBakePreview = Volume->bShowBakePreview;
+		StoredLook.PreviewMode = Volume->PreviewMode;
+		StoredLook.PreviewPointSize = Volume->PreviewPointSize;
+		StoredLook.Preview = Volume->PreviewSettings;
+		bHasStoredLook = true;
 		return;
 	}
 
-	StoredLook.Bake = Volume->BakeSettings;
-	StoredLook.Contact = Volume->Contact;
-	StoredLook.Ambient = Volume->Ambient;
-	StoredLook.Bounce = Volume->Bounce;
-	StoredLook.Ambient.HDRI = nullptr;
-	StoredLook.AmbientHDRI = Volume->Ambient.HDRI ? FSoftObjectPath(Volume->Ambient.HDRI.Get()) : FSoftObjectPath();
-	StoredLook.IntensityScale = Volume->IntensityScale;
-	StoredLook.FilterStrength = Volume->FilterStrength;
-	StoredLook.bEnabled = Volume->bEnabled;
-	StoredLook.bShowBakePreview = Volume->bShowBakePreview;
-	StoredLook.PreviewMode = Volume->PreviewMode;
-	StoredLook.PreviewPointSize = Volume->PreviewPointSize;
-	StoredLook.Preview = Volume->PreviewSettings;
-	bHasStoredLook = true;
+	if (ARRFGIDetailVolume* Detail = Cast<ARRFGIDetailVolume>(GetOwner()))
+	{
+		StoredLook.Bake = Detail->BakeSettings;
+		StoredLook.IntensityScale = Detail->IntensityScale;
+		StoredLook.bEnabled = Detail->bEnabled;
+		StoredLook.Preview = Detail->PreviewSettings;
+		bHasStoredLook = true;
+	}
 }
 
 void URRFGIVolumeComponent::LoadStoredLookFromBlob()
@@ -844,32 +872,41 @@ void URRFGIVolumeComponent::ApplySettingsToOwner()
 	}
 
 	ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
-	if (!Volume)
+	if (Volume)
 	{
+		const FString FileSize = Volume->BakeSettings.SavedFileSize;
+		Volume->BakeSettings = StoredLook.Bake;
+		Volume->BakeSettings.SavedFileSize = FileSize;
+		Volume->Contact = StoredLook.Contact;
+		Volume->Ambient = StoredLook.Ambient;
+		Volume->Bounce = StoredLook.Bounce;
+		if (StoredLook.AmbientHDRI.IsValid())
+		{
+			UObject* Loaded = StoredLook.AmbientHDRI.ResolveObject();
+			if (!Loaded)
+			{
+				Loaded = StoredLook.AmbientHDRI.TryLoad();
+			}
+			Volume->Ambient.HDRI = Cast<UTexture2D>(Loaded);
+		}
+		Volume->IntensityScale = StoredLook.IntensityScale;
+		Volume->FilterStrength = StoredLook.FilterStrength;
+		Volume->bEnabled = StoredLook.bEnabled;
+		SetIntensityScale(StoredLook.IntensityScale);
+		bAppliedStoredLook = true;
+		UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI restored volume settings from bake file on %s."), *GetNameSafe(Volume));
 		return;
 	}
 
-	const FString FileSize = Volume->BakeSettings.SavedFileSize;
-	Volume->BakeSettings = StoredLook.Bake;
-	Volume->BakeSettings.SavedFileSize = FileSize;
-	Volume->Contact = StoredLook.Contact;
-	Volume->Ambient = StoredLook.Ambient;
-	Volume->Bounce = StoredLook.Bounce;
-	if (StoredLook.AmbientHDRI.IsValid())
+	if (ARRFGIDetailVolume* Detail = Cast<ARRFGIDetailVolume>(GetOwner()))
 	{
-		UObject* Loaded = StoredLook.AmbientHDRI.ResolveObject();
-		if (!Loaded)
-		{
-			Loaded = StoredLook.AmbientHDRI.TryLoad();
-		}
-		Volume->Ambient.HDRI = Cast<UTexture2D>(Loaded);
+		Detail->BakeSettings.Resolution = StoredLook.Bake.Resolution;
+		Detail->IntensityScale = StoredLook.IntensityScale;
+		Detail->bEnabled = StoredLook.bEnabled;
+		SetIntensityScale(StoredLook.IntensityScale);
+		bAppliedStoredLook = true;
+		UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI restored detail volume settings from bake file on %s."), *GetNameSafe(Detail));
 	}
-	Volume->IntensityScale = StoredLook.IntensityScale;
-	Volume->FilterStrength = StoredLook.FilterStrength;
-	Volume->bEnabled = StoredLook.bEnabled;
-	SetIntensityScale(StoredLook.IntensityScale);
-	bAppliedStoredLook = true;
-	UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI restored volume settings from bake file on %s."), *GetNameSafe(Volume));
 }
 
 void URRFGIVolumeComponent::RestoreGpuFromSaved()
@@ -983,15 +1020,20 @@ void URRFGIVolumeComponent::RestoreGpuFromSaved()
 		PreviewReadbackCount);
 
 	const ARRFGIVolume* Volume = Cast<ARRFGIVolume>(GetOwner());
+	const ARRFGIDetailVolume* Detail = Cast<ARRFGIDetailVolume>(GetOwner());
 	if (SavedVoxels.Num() > 0)
 	{
-		RebuildBakePreview(Volume ? Volume->PreviewSettings : FRRFGIPreviewSettings());
+		RebuildBakePreview(Volume ? Volume->PreviewSettings : (Detail ? Detail->PreviewSettings : FRRFGIPreviewSettings()));
 	}
 	SavedVoxels.Empty();
 	SetComponentTickEnabled(false);
 	if (Volume)
 	{
 		SetIntensityScale(Volume->IntensityScale);
+	}
+	else if (Detail)
+	{
+		SetIntensityScale(Detail->IntensityScale);
 	}
 	const FBox EvalBox = GetEvaluateBounds();
 	RequestRealtimeLightRefresh();
@@ -1245,6 +1287,18 @@ bool URRFGIVolumeComponent::StoreCapturedGI(const FRRFGIPreviewSettings& Preview
 		UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI Store GI skipped on %s: no live GPU bake. Capture first."), *GetNameSafe(GetOwner()));
 		return false;
 	}
+	if (!RRFGIDenseStoreFits(Resolution.X))
+	{
+		UE_LOG(LogRRFGIBake, Error,
+			TEXT("RRF-GI Store GI skipped on %s: live %d^3 is too large. Recapture (2048 is fine; the grid is capped so the file stays under 100 MB)."),
+			*GetNameSafe(GetOwner()), Resolution.X);
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(0x5246474A, 10.0f, FColor::Red,
+				FString::Printf(TEXT("RRF-GI: live %d^3 cannot be stored. Recapture — 2048 now stays under 100 MB."), Resolution.X));
+		}
+		return false;
+	}
 
 	TArray<FFloat16Color> Irradiance;
 	TArray<FFloat16Color> Visibility;
@@ -1293,13 +1347,14 @@ bool URRFGIVolumeComponent::StoreCapturedGI(const FRRFGIPreviewSettings& Preview
 void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview)
 {
 	const int32 RequestedDim = RRFGIRequestedBakeDim(Settings.Resolution);
-	const int32 Dim = RRFGIGpuVolumeDimForWorld(RequestedDim, WorldBounds.GetSize().GetMax());
+	const FVector VolumeSize = WorldBounds.GetSize();
+	const int32 Dim = RRFGIGpuVolumeDimForWorldBox(RequestedDim, VolumeSize);
 	Resolution = FIntVector(Dim, Dim, Dim);
-	if (RequestedDim != Dim && GEngine)
+	if (Settings.Resolution != Dim && GEngine)
 	{
-		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 3, 8.0f, FColor::Orange,
-			FString::Printf(TEXT("RRF-GI: %d^3 → %d^3 (%.0f cm cells). Large volumes stay coarse so lighting interpolates, not occupancy cubes."),
-				RequestedDim, Dim, WorldBounds.GetSize().GetMax() / FMath::Max(Dim, 1)));
+		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this) + 3, 8.0f, FColor::Cyan,
+			FString::Printf(TEXT("RRF-GI: Resolution %d bakes at %d^3 so the file stays under 100 MB."),
+				Settings.Resolution, Dim));
 	}
 
 	UWorld* World = GetWorld();
@@ -1342,15 +1397,20 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 
 	{
 		FScopedSlowTask Slow(3.0f, NSLOCTEXT("RRFGI", "CaptureGpu", "RRF-GI capture"));
-		Slow.MakeDialog(true);
 		Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "CaptureGpuBake", "GPU bake..."));
 		const double StartTime = FPlatformTime::Seconds();
 		FTextureRHIRef GpuIrradiance;
 		FTextureRHIRef GpuVisibility;
 		const ARRFGIVolume* OwnerVolume = Cast<ARRFGIVolume>(Owner);
+		if (!OwnerVolume)
+		{
+			OwnerVolume = RRFGIFindOverlappingParent(World, WorldBounds);
+		}
 		const FVector3f BounceStrength = OwnerVolume
 			? FVector3f(OwnerVolume->Bounce.First, OwnerVolume->Bounce.Second, OwnerVolume->Bounce.Third)
 			: FVector3f(0.45f, 0.32f, 0.18f);
+		TArray<FBox> BlockBoxes;
+		RRFGICollectBlockBoxes(World, WorldBounds, BlockBoxes);
 		const bool bGpuOk = RRFGIRunGpuBake(
 			World,
 			GetOwner(),
@@ -1361,7 +1421,8 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			SkyColor,
 			GpuIrradiance,
 			GpuVisibility,
-			BounceStrength);
+			BounceStrength,
+			BlockBoxes);
 		const double ElapsedMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
 		if (bGpuOk && GpuIrradiance.IsValid())
 		{
@@ -1375,19 +1436,22 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			IrradianceVolumeRHI = GpuIrradiance;
 			VisibilityVolumeRHI = GpuVisibility;
 			BakePreview.Reset();
-			RRFGIEnqueuePreviewReadback(
-				IrradianceVolumeRHI,
-				VisibilityVolumeRHI,
-				Dim,
-				PreviewIrrReadback,
-				PreviewVisReadback,
-				PreviewGridDim,
-				PreviewReadbackCount);
 			bHasGpuData = true;
 			bBakedLightShadows = Settings.bBakeLightShadows;
 			SetComponentTickEnabled(false);
+			if (Dim <= 192)
+			{
+				RRFGIEnqueuePreviewReadback(
+					IrradianceVolumeRHI,
+					VisibilityVolumeRHI,
+					Dim,
+					PreviewIrrReadback,
+					PreviewVisReadback,
+					PreviewGridDim,
+					PreviewReadbackCount);
+			}
 			Slow.EnterProgressFrame(1.0f, NSLOCTEXT("RRFGI", "CaptureGpuStore", "Storing GI..."));
-			if (StoreCapturedGI(Preview))
+			if (RRFGIDenseStoreFits(Dim) && StoreCapturedGI(Preview))
 			{
 				UE_LOG(LogRRFGIBake, Display, TEXT("RRF-GI GPU bake ready and stored (%s). Save the level to keep it after reopen."),
 					*GetNameSafe(GetOwner()));
@@ -1396,6 +1460,7 @@ void URRFGIVolumeComponent::CaptureFallbackField(const FBox& WorldBounds, const 
 			{
 				UE_LOG(LogRRFGIBake, Warning, TEXT("RRF-GI GPU bake is live but Store GI readback failed. Click Store GI before closing."));
 			}
+			RequestRealtimeLightRefresh();
 			Slow.EnterProgressFrame(1.0f);
 			return;
 		}

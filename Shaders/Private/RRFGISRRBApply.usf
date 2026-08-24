@@ -1,0 +1,24 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 7 — passthrough when disabled; residual blend when enabled (future).
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float4> IndirectTexture;
+RWTexture2D<float4> OutIndirect;
+float SRRBBlend;
+uint bSRRBEnabled;
+float2 InvTextureSize;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 Pixel = DispatchThreadId.xy;
+	float4 Base = IndirectTexture[Pixel];
+	if (bSRRBEnabled == 0 || SRRBBlend <= 1e-6)
+	{
+		OutIndirect[Pixel] = Base;
+		return;
+	}
+	// Full brick lookup wired when SRRB runtime buffers are bound from C++.
+	OutIndirect[Pixel] = Base;
+}

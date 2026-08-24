@@ -1,6 +1,8 @@
 # RRF-GI
 
-Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
+**Version 1.05** for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
+
+Radiance Response Field global illumination.
 
 This is a **code-only** plugin. Enabling it does not add maps, meshes, or files under the project's `Content/` folder.
 
@@ -64,3 +66,7 @@ If Lumen is also disabled in the project (`r.Lumen.DiffuseIndirect.Allow=0`), in
 ## License
 
 Copyright 2026 3DAW. All Rights Reserved. Distributed on Fab under the Fab / Unreal Engine Marketplace EULA.
+
+## Version 1.05
+
+- Lowest scalability keeps sky lighting and screen-space light shadows, so interiors stay shaded instead of a flat GI pass.

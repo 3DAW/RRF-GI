@@ -1,4 +1,5 @@
 // Copyright 2026 3DAW. All Rights Reserved.
+// Shader cache bump: 2026-08-23-lowest-lights-v3
 
 #include "/Engine/Public/Platform.ush"
 
@@ -9,15 +10,22 @@ Texture2D IndirectTexture;
 SamplerState PointClampSampler;
 float Intensity;
 float ContactStrength;
-uint DebugMode;
-uint bHasVolume;
 float Bounce1;
 float Bounce2;
 float Bounce3;
 float PreserveDirect;
 float ShadowSoftness;
+float BakedShadowStrength;
+float BakedShadowBlur;
 float2 InvTextureSize;
 uint CompositeMode;
+uint DebugMode;
+uint bHasVolume;
+uint bApplyBakedShadows;
+Texture2D OccupancyTexture;
+Texture2D ScreenShadowTexture;
+float ScreenShadowStrength;
+uint bApplyScreenShadows;
 
 float3 Heatmap(float T)
 {
@@ -63,9 +71,9 @@ float3 SoftenShadowEdges(float2 UV, float3 CenterColor, float CenterZ)
 		return CenterColor;
 	}
 
-	float NearWeight = saturate(CenterZ * 5.0);
-	SoftAmt *= lerp(0.4, 1.0, NearWeight);
-	float SoftPx = lerp(1.0, 4.25, SoftAmt);
+	float NearWeight = saturate((CenterZ - 0.55) / 0.4);
+	SoftAmt *= lerp(0.55, 1.0, NearWeight);
+	float SoftPx = lerp(1.5, 6.0, SoftAmt);
 	float CenterLum = max(dot(CenterColor, float3(0.2126, 0.7152, 0.0722)), 1e-4);
 	float3 CenterAlbedo = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb);
 	float CenterAlbedoLum = max(dot(CenterAlbedo, float3(0.2126, 0.7152, 0.0722)), 0.05);
@@ -126,6 +134,58 @@ float3 SoftenShadowEdges(float2 UV, float3 CenterColor, float CenterZ)
 	return CenterColor * (OutLight / CenterLight);
 }
 
+float BlurMask(float2 UV, float CenterShade, float CenterZ, uint bScreen)
+{
+	float SoftPx = max(clamp(BakedShadowBlur, 0.0, 16.0), 5.0);
+	if (bScreen > 0)
+	{
+		SoftPx = min(SoftPx, 6.0) * 0.85;
+	}
+	else
+	{
+		// Reversed-Z: nearer pixels sit close to 1. Extra occupancy blur hides voxel cubes.
+		float Nearness = saturate((CenterZ - 0.72) / 0.26);
+		SoftPx *= lerp(1.0, 2.4, Nearness);
+	}
+	if (SoftPx < 0.05 || CenterZ <= 0.0 || CenterZ >= 1.0)
+	{
+		return CenterShade;
+	}
+
+	float Acc = CenterShade;
+	float WSum = 1.0;
+	const float2 Offsets[8] = {
+		float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+		float2(0.707, 0.707), float2(-0.707, 0.707), float2(0.707, -0.707), float2(-0.707, -0.707)
+	};
+	const float Rings[2] = { 0.45, 1.0 };
+	[unroll]
+	for (int r = 0; r < 2; r++)
+	{
+		[unroll]
+		for (int t = 0; t < 8; t++)
+		{
+			float2 SampleUV = UV + Offsets[t] * SoftPx * Rings[r] * InvTextureSize;
+			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0)
+			{
+				continue;
+			}
+			float Wz = exp(-abs(SampleZ - CenterZ) * 900.0);
+			if (Wz < 0.05)
+			{
+				continue;
+			}
+			float SampleShade = (bScreen > 0)
+				? saturate(ScreenShadowTexture.SampleLevel(PointClampSampler, SampleUV, 0).r)
+				: saturate(OccupancyTexture.SampleLevel(PointClampSampler, SampleUV, 0).a);
+			Acc += SampleShade * Wz;
+			WSum += Wz;
+		}
+	}
+	return Acc / max(WSum, 1e-4);
+}
+
 void MainPS(
 	in noperspective float4 UVAndScreenPos : TEXCOORD0,
 	in float4 SvPosition : SV_POSITION,
@@ -134,8 +194,17 @@ void MainPS(
 	float2 UV = UVAndScreenPos.xy;
 	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
 	float3 SceneColorRaw = SceneColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb;
-	float3 SceneColor = SoftenShadowEdges(UV, SceneColorRaw, DeviceZ);
+	// UE shadow maps are off on Lowest; SoftenShadowEdges smears full-bright SceneColor.
+	float3 SceneColor = (bApplyBakedShadows > 0)
+		? SceneColorRaw
+		: SoftenShadowEdges(UV, SceneColorRaw, DeviceZ);
 	float3 BaseColor = saturate(SceneBaseColorTexture.SampleLevel(PointClampSampler, UV, 0).rgb);
+	if (dot(BaseColor, BaseColor) < 1e-5)
+	{
+		float SceneLum = max(dot(SceneColorRaw, float3(0.2126, 0.7152, 0.0722)), 0.04);
+		BaseColor = saturate(SceneColorRaw / SceneLum) * 0.18;
+	}
+	BaseColor = max(BaseColor, 0.04);
 	float4 Packed = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
 	float3 Indirect = max(Packed.rgb, 0.0) * max(Intensity, 0.0);
 	float AO = saturate(Packed.a);
@@ -177,29 +246,67 @@ void MainPS(
 		return;
 	}
 
-	float Contact = lerp(1.0, pow(saturate(AO), 1.35), saturate(ContactStrength));
-	float3 Direct = SceneColor * Contact;
-	float DirectLum = dot(max(SceneColor, 0.0), float3(0.2126, 0.7152, 0.0722));
-	// Preserve Direct: keep sun/deferred lighting, but use a *soft* mask.
-	// A hard threshold (old 4.5x + pow) stair-stepped with shadow-map edges.
+	float Crease = lerp(1.0, pow(saturate(AO), 1.35), saturate(ContactStrength));
+	float OccupancyRaw = saturate(OccupancyTexture.SampleLevel(PointClampSampler, UV, 0).a);
+	float Occupancy = BlurMask(UV, OccupancyRaw, DeviceZ, 0);
+	// Bakes floor LightVis near 0.4. Stretch into umbra but keep a gray penumbra
+	// band — the old 0.38 floor + square + high exponent made a hard cut.
+	Occupancy = saturate((Occupancy - 0.18) / 0.82);
+	Occupancy = lerp(Occupancy, Occupancy * Occupancy, 0.18);
+
+	float ScreenVis = 1.0;
+	if (bApplyScreenShadows > 0)
+	{
+		float ScreenRaw = saturate(ScreenShadowTexture.SampleLevel(PointClampSampler, UV, 0).r);
+		ScreenVis = BlurMask(UV, ScreenRaw, DeviceZ, 1);
+		ScreenVis = lerp(ScreenVis, ScreenVis * ScreenVis, 0.2);
+	}
+
+	float3 Direct = SceneColor;
+	float ShadowVis = 1.0;
+	if (bApplyBakedShadows > 0)
+	{
+		float Strength = saturate(BakedShadowStrength);
+		ShadowVis = pow(max(Occupancy, 0.04), lerp(0.2, 0.82, Strength));
+		Direct *= ShadowVis;
+	}
+	if (bApplyScreenShadows > 0)
+	{
+		float Strength = saturate(ScreenShadowStrength);
+		float ScreenUmbra = pow(max(ScreenVis, 0.04), lerp(0.2, 0.55, Strength));
+		ScreenUmbra = min(ScreenUmbra, lerp(1.0, ShadowVis, 0.35) + 0.08);
+		ShadowVis *= ScreenUmbra;
+		Direct *= ScreenUmbra;
+	}
+	Direct *= Crease;
+	Direct *= lerp(0.88, 1.0, saturate(ShadowVis * 1.1));
+
+	float DirectLum = dot(max(Direct, 0.0), float3(0.2126, 0.7152, 0.0722));
 	float Preserve = saturate(PreserveDirect);
-	float Lit = saturate(DirectLum * lerp(0.85, 2.35, Preserve));
-	float SunMask = Lit * Lit * (3.0 - 2.0 * Lit); // smoothstep 0→1
-	float Shadow = saturate(1.0 - SunMask);
-	float Mid = Shadow * Shadow;
-	float Deep = Mid * Shadow;
-	float BounceWeight = saturate(Bounce1) * Shadow
-		+ saturate(Bounce2) * Mid
-		+ saturate(Bounce3) * Deep;
+	float Lit = saturate(DirectLum * lerp(0.55, 1.6, Preserve));
+	float SunMask = Lit * Lit * (3.0 - 2.0 * Lit);
 	float3 Albedo = BaseColor;
-	// Cap + scale: baked irradiance includes direct; full add doubles lighting.
-	float3 GiColor = clamp(Indirect, 0.0, 1.15) * Albedo * BounceWeight * 0.55;
+	float BounceMix = saturate(Bounce1) * 1.1 + saturate(Bounce2) * 0.4 + saturate(Bounce3) * 0.2;
+	float GiAmt;
+	if (bApplyBakedShadows > 0)
+	{
+		// Lowest: SceneColor is unshadowed direct. Occupancy darkens Direct; bounce must
+		// fill umbra instead of being crushed there (old path went pitch black).
+		float FakeSun = SunMask * Preserve * 0.38;
+		GiAmt = BounceMix * lerp(0.92, 0.58, FakeSun);
+		GiAmt *= lerp(0.72, 1.0, saturate(pow(max(ShadowVis, 0.04), 0.45)));
+	}
+	else
+	{
+		GiAmt = BounceMix * lerp(0.95, 0.32, SunMask * Preserve);
+		GiAmt *= lerp(0.22, 1.0, saturate(ShadowVis * ShadowVis * 0.75 + 0.12));
+	}
+	float3 GiColor = clamp(Indirect, 0.0, 1.75) * Albedo * GiAmt;
 	float3 Result = Direct;
 
 	if (CompositeMode == 1)
 	{
-		// Overlay-tinted lift only — never replace HDR Direct with saturate().
-		float3 Lift = clamp(Indirect * BounceWeight, 0.0, 1.15) * 0.55;
+		float3 Lift = clamp(GiColor, 0.0, 1.5);
 		float3 Layer = saturate(0.5 + Lift * 0.5);
 		float3 OverlayTint = OverlayBlend(Albedo, Layer);
 		float Mix = saturate(dot(Lift, float3(0.2126, 0.7152, 0.0722)) * 1.5);
@@ -207,7 +314,7 @@ void MainPS(
 	}
 	else if (CompositeMode == 2)
 	{
-		float3 Lift = clamp(Indirect * BounceWeight, 0.0, 1.15) * 0.55;
+		float3 Lift = clamp(GiColor, 0.0, 1.5);
 		float3 Layer = saturate(0.5 + Lift * 0.5);
 		float3 SoftTint = SoftLightBlend(Albedo, Layer);
 		float Mix = saturate(dot(Lift, float3(0.2126, 0.7152, 0.0722)) * 1.5);

@@ -1,6 +1,6 @@
 # RRF-GI Quick Start
 
-**Radiance Response Field Global Illumination** — GPU-baked indirect lighting for Unreal Engine 5.8, deferred renderer, Windows 64-bit.
+**Version 1.05** — Radiance Response Field Global Illumination for Unreal Engine 5.8, deferred renderer, Windows 64-bit.
 
 For the full feature list, project settings, bake options, packaging, and troubleshooting, see [UserGuide.md](UserGuide.md).
 
@@ -51,6 +51,8 @@ For the full feature list, project settings, bake options, packaging, and troubl
    This serialises the volume into the level actor. **Save the level (`Ctrl+S`).**  
    The bake is now embedded in the map — packaged games load it without re-baking.
 
+Optional helpers (Place Actors): **RRFGI Detail Volume** (high-res extra shadows — recapture the parent after placing it), **RRFGI Block Volume** (dims GI; Amount / Fade compose the hole), **RRFGI Beacon Volume** (box emitter). Use **one** parent RRFGI Volume for the room. A second parent overlapping the first only overrides GI inside its own box; it does not add extra bounce from the first.
+
 ---
 
 ## Post-bake adjustments (no re-bake needed)
@@ -64,6 +66,8 @@ All sliders take effect immediately in the viewport:
 | Bounce Mix | Blend between 0-bounce and full-bounce GI |
 | Intensity Scale | Overall indirect brightness multiplier |
 | Filter Strength | Bilateral denoise radius |
+| Shadow Mode | Realtime = screen-space every frame. Cached = occupancy from last capture (no camera-edge artifacts). Recapture when lights move. |
+| VR Thicker Screen Shadows | On in VR: thicker screen-space shadows. Uncheck on the volume for desktop-thin rays |
 
 ---
 

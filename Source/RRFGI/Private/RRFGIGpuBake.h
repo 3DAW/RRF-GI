@@ -24,6 +24,20 @@ inline constexpr int32 RRFGIBakePathBytes = 256;
 inline constexpr int32 RRFGIBakeHeaderV3Bytes = RRFGIBakeHeaderV2Bytes + RRFGIBakeStateBytes + RRFGIBakePathBytes;
 inline constexpr int32 RRFGIBakeDenseHeaderBytes = RRFGIBakeHeaderV3Bytes + 8;
 
+inline constexpr int32 RRFGIMaxStoreBytes = 100 * 1024 * 1024;
+
+/** Dense store copies two float16 volumes. Never above 100 MB; 512^3 is 2 GB and asserts. */
+inline bool RRFGIDenseStoreFits(int32 Dim)
+{
+	if (Dim < 8 || Dim > RRFGI_MAX_GPU_VOLUME_DIM)
+	{
+		return false;
+	}
+	const int64 VoxelCount = static_cast<int64>(Dim) * Dim * Dim;
+	const int64 Bytes = VoxelCount * 2 * static_cast<int64>(sizeof(FFloat16Color));
+	return Bytes > 0 && Bytes <= RRFGIMaxStoreBytes;
+}
+
 inline void RRFGIPackStoredState(float Out[RRFGIBakeStateFloats], const FRRFGIStoredVolumeState& S)
 {
 	FMemory::Memzero(Out, RRFGIBakeStateBytes);
@@ -297,7 +311,8 @@ bool RRFGIRunGpuBake(
 	const FLinearColor& SkyColor,
 	FTextureRHIRef& OutIrradianceRHI,
 	FTextureRHIRef& OutVisibilityRHI,
-	const FVector3f& BounceStrength = FVector3f(0.45f, 0.32f, 0.18f));
+	const FVector3f& BounceStrength = FVector3f(0.45f, 0.32f, 0.18f),
+	const TArray<FBox>& BlockBoxes = TArray<FBox>());
 
 bool RRFGIReadbackGpuBake(
 	FTextureRHIRef IrradianceRHI,

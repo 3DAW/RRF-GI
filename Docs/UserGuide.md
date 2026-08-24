@@ -1,6 +1,6 @@
 # RRF-GI User Guide
 
-Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
+**Version 1.05** — Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
 
 This guide explains what the plugin adds, how it works, and how to install, bake, and ship it in a project.
 
@@ -120,6 +120,8 @@ Recommended first setup:
 
 Place one volume per authored space. Overlapping volumes add together; keep them non-overlapping for the cleanest look.
 
+The bake grid is always a cube of voxels fitted to the brush. A slab such as 2400×2400×1200 used to stretch those voxels in XY and look blocky compared to a 1200 cube. Capture now keeps the short-axis cell size, so that slab at Resolution 64 uses 128³ instead of 64³.
+
 ### 6.3 First bake
 
 1. Select the volume.
@@ -145,8 +147,23 @@ These take effect immediately in the viewport:
 | **Contact** | Crease AO on fridge bases, cabinet corners, etc. |
 | **Bounces** | 1st / 2nd / 3rd bounce mix and preserve-direct |
 | **Blend** | Albedo (keep texture color), Overlay, Soft Light, Multiply |
+| **Shadow Mode** | Realtime (screen-space rays every frame) or Cached (occupancy from last capture, no camera-edge artifacts). Recapture when lights move. |
+| **Screen Shadow Strength / Distance** | Lowest + Realtime mode: depth-buffer shadows from scene lights |
+| **VR Thicker Screen Shadows** | On (default): thicker screen-space rays in VR/stereo so both eyes match. Uncheck to use the same thin rays as desktop |
 
 Recapture only when geometry or the sun / light layout changes.
+
+### 6.5 Detail, block, and beacon volumes
+
+These helpers refine one parent **RRFGI Volume**. They do not replace it and they do not steal the camera.
+
+| Actor | Use |
+|---|---|
+| **RRFGI Detail Volume** | Higher-res bake that **deepens shadows** in the same area (parent color stays). Recapture the parent after placing it, or click Capture on the detail actor. Status shows whether it has a bake. |
+| **RRFGI Block Volume** | Dims evaluated GI inside the box. **Amount** (0–1) and **Fade (cm)** control the hole. Ambient fill still applies. Leave **Cut Bake** off if you want bounce to travel through; turn it on only to exclude that space from the bake. |
+| **RRFGI Beacon Volume** | Box emitter. Color / intensity update live. Recapture the parent so bounce from the beacon is stored in the field. |
+
+Caps: 4 detail volumes, 8 block volumes, beacons share the existing 16 light slots (preferred so a dim fill light does not drop them). Disable with **bEnabled** and recapture.
 
 ---
 
@@ -161,7 +178,8 @@ Recapture only when geometry or the sun / light layout changes.
 | AO Contrast | 1 = linear, 1.5–2 = stronger corners |
 | Monte Carlo | Enable stochastic sampling |
 | Soft Area Shadows | Extra jittered rays for rect / area lights |
-| Bake Light Shadows | Extra shadow rays toward lights so bounce darkens in shadow |
+| Bake Light Shadows | Occupancy traces toward lights. Stores a soft shadow mask for floors/walls even when Unreal shadow maps are off. Recapture required. |
+| Shadow Softness (cm) | Penumbra radius of those baked shadows. Larger = blurrier. |
 | Surface Voxels Only | Skip empty air / solids; bake near geometry |
 | Surface Shell (cm) | How far from geometry a voxel is still baked |
 | AO Falloff | How fast baked AO fades away from surfaces |

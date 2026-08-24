@@ -5,6 +5,7 @@
 #include "SceneViewExtension.h"
 #include "RenderGraphResources.h"
 #include "HAL/CriticalSection.h"
+#include "RRFGITypes.h"
 
 class FRRFGIViewExtension final : public FSceneViewExtensionBase
 {
@@ -13,12 +14,18 @@ public:
 
 	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override;
 	virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override;
-	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override {}
+	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override;
 
 	virtual void PrePostProcessPass_RenderThread(
 		FRDGBuilder& GraphBuilder,
 		const FSceneView& View,
 		const FPostProcessingInputs& Inputs) override;
+
+	virtual void SubscribeToPostProcessingPass(
+		EPostProcessingPass Pass,
+		const FSceneView& InView,
+		FPostProcessingPassDelegateArray& InOutPassCallbacks,
+		bool bIsPassEnabled) override;
 
 	virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override;
 
@@ -33,12 +40,34 @@ private:
 	void GatherLightBasis(const FSceneView& View);
 	void GatherSceneLights(const FSceneView& View);
 	void PublishPassState(const FSceneView& InView);
+	void AddRRFGIPasses(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& View,
+		FRDGTextureRef SceneColor,
+		FRDGTextureRef SceneDepth,
+		FRDGTextureRef GBufferA,
+		FRDGTextureRef GBufferC);
+	FScreenPassTexture AddGIToPostProcessChain(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& View,
+		const FPostProcessMaterialInputs& Inputs);
 
 	struct FRRFGIPassState
 	{
 		bool bHasVolume = false;
 		FTextureRHIRef VolumeIrradiance;
 		FTextureRHIRef VolumeVisibility;
+		FTextureRHIRef DetailIrradiance[RRFGI_MAX_DETAIL_VOLUMES];
+		FTextureRHIRef DetailVisibility[RRFGI_MAX_DETAIL_VOLUMES];
+		FVector4f DetailWorldMin[RRFGI_MAX_DETAIL_VOLUMES];
+		FVector4f DetailWorldSize[RRFGI_MAX_DETAIL_VOLUMES];
+		FVector4f DetailDimensions[RRFGI_MAX_DETAIL_VOLUMES];
+		uint32 DetailCount = 0;
+		FVector4f BlockMin[RRFGI_MAX_BLOCK_VOLUMES];
+		FVector4f BlockMax[RRFGI_MAX_BLOCK_VOLUMES];
+		uint32 BlockCount = 0;
+		float RegionFadeCm = RRFGI_REGION_FADE_CM;
+		float VolumeIntensity = 1.0f;
 		FVector3f VolumeWorldMin = FVector3f::ZeroVector;
 		FVector3f VolumeWorldSize = FVector3f::OneVector;
 		FVector3f VolumeDimensions = FVector3f(32.0f, 32.0f, 32.0f);
@@ -69,8 +98,17 @@ private:
 		bool bScreenSpaceGI = false;
 		float ScreenSpaceGIStrength = 0.7f;
 		float ScreenSpaceGIDistance = 260.0f;
+		bool bScreenSpaceShadows = false;
+		float ScreenShadowStrength = 0.85f;
+		float ScreenShadowDistanceCm = 380.0f;
+		bool bVRThickerScreenShadows = true;
+		uint32 ShadowMode = 0;
+		bool bRecaptureShadowsWhenLightsMove = false;
 		float FilterStrength = 0.7f;
 		float RealtimeLightSoftness = 3.0f;
+		float BakedShadowStrength = 0.75f;
+		float BakedShadowBlur = 3.0f;
+		bool bApplyBakedShadows = false;
 		float Bounce1 = 0.45f;
 		float Bounce2 = 0.32f;
 		float Bounce3 = 0.18f;
@@ -120,8 +158,20 @@ private:
 	bool bScreenSpaceGI = false;
 	float ScreenSpaceGIStrength = 0.7f;
 	float ScreenSpaceGIDistance = 260.0f;
+	bool bScreenSpaceShadows = false;
+	float ScreenShadowStrength = 0.85f;
+	float ScreenShadowDistanceCm = 380.0f;
+	bool bVRThickerScreenShadows = true;
+	uint32 ShadowMode = 0;
+	bool bRecaptureShadowsWhenLightsMove = false;
+	uint32 CachedShadowLightHash = 0;
+	uint32 PendingCachedLightHash = 0;
+	int32 CachedLightStableFrames = 0;
 	float FilterStrength = 0.7f;
 	float RealtimeLightSoftness = 3.0f;
+	float BakedShadowStrength = 0.75f;
+	float BakedShadowBlur = 3.0f;
+	bool bApplyBakedShadows = false;
 	float Bounce1 = 0.45f;
 	float Bounce2 = 0.32f;
 	float Bounce3 = 0.18f;
@@ -146,10 +196,22 @@ private:
 	FVector3f VolumeDimensions = FVector3f(32.0f, 32.0f, 32.0f);
 	FTextureRHIRef VolumeIrradiance;
 	FTextureRHIRef VolumeVisibility;
+	FTextureRHIRef DetailIrradiance[RRFGI_MAX_DETAIL_VOLUMES];
+	FTextureRHIRef DetailVisibility[RRFGI_MAX_DETAIL_VOLUMES];
+	FVector4f DetailWorldMin[RRFGI_MAX_DETAIL_VOLUMES];
+	FVector4f DetailWorldSize[RRFGI_MAX_DETAIL_VOLUMES];
+	FVector4f DetailDimensions[RRFGI_MAX_DETAIL_VOLUMES];
+	uint32 DetailCount = 0;
+	FVector4f BlockMin[RRFGI_MAX_BLOCK_VOLUMES];
+	FVector4f BlockMax[RRFGI_MAX_BLOCK_VOLUMES];
+	uint32 BlockCount = 0;
+	float RegionFadeCm = RRFGI_REGION_FADE_CM;
+	float VolumeIntensity = 1.0f;
 
 	struct FHistory
 	{
 		TRefCountPtr<IPooledRenderTarget> Texture;
+		TRefCountPtr<IPooledRenderTarget> Shadow;
 		FIntPoint Extent = FIntPoint::ZeroValue;
 		FIntRect ViewRect = FIntRect(0, 0, 0, 0);
 		uint64 WorldId = 0;

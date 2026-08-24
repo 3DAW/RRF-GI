@@ -78,8 +78,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	// Hard reject: disocclusion, big camera move, or history leaves the view.
-	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 18.0 || CameraShift > 8.0)
+	// Hard reject on modest pans. 48px / 120cm left last-frame AO glued to walls.
+	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 22.0 || CameraShift > 40.0)
 	{
 		OutIndirect[DispatchThreadId.xy] = Current;
 		return;
@@ -101,7 +101,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	float HistoryZ = SceneDepthTexture.SampleLevel(PointClampSampler, HistoryUV, 0).r;
-	if (HistoryZ <= 0.0 || HistoryZ >= 1.0 || abs(HistoryZ - DeviceZ) > 0.004)
+	if (abs(HistoryZ - DeviceZ) > 0.012)
 	{
 		OutIndirect[DispatchThreadId.xy] = Current;
 		return;
@@ -125,14 +125,13 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float Lum = dot(Current.rgb, float3(0.2126, 0.7152, 0.0722));
 	float Pad = lerp(0.04, 0.008, saturate(Lum * 8.0));
 	float3 HistoryRGB = clamp(History.rgb, MinC - Pad, MaxC + Pad);
-	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.55, 1.6, saturate(Lum * 4.0)));
+	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.35, 0.9, saturate(Lum * 4.0)));
 	float AOReject = saturate(abs(History.a - Current.a) * 2.2);
-	float MotionReject = saturate((MotionPx - 2.0) / 10.0);
-	float CameraReject = saturate(CameraShift / 4.0);
-	// Bias toward current so pans don't leave trails, but not so hard that a
-	// bright post-bake frame locks the image white.
-	float Alpha = max(max(TemporalAlpha, 0.18), max(ColorReject * 0.25, max(AOReject * 0.2, max(MotionReject, CameraReject))));
+	// Any camera move must drop history. 88% last-frame GI is the "water" on pans.
+	float MotionReject = saturate(MotionPx / 3.0);
+	float CameraReject = saturate(CameraShift / 6.0);
+	float Alpha = max(max(TemporalAlpha, 0.12), max(ColorReject * 0.4, max(AOReject * 0.55, max(MotionReject, CameraReject))));
 	Alpha = saturate(Alpha);
-	float AO = lerp(History.a, Current.a, Alpha);
+	float AO = lerp(History.a, Current.a, max(Alpha, MotionReject));
 	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));
 }

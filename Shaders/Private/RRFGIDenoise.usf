@@ -260,6 +260,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	float4 Result = lerp(Center, Filtered, saturate(Strength));
-	Result.a = saturate(Result.a);
+	// Keep occupancy / contact darker than the spatial filter so GI denoise
+	// does not lift furniture shadows toward the lit floor.
+	Result.a = min(saturate(Center.a), saturate(Result.a));
 	OutIndirect[DispatchThreadId.xy] = all(isfinite(Result.rgb)) ? Result : Center;
 }

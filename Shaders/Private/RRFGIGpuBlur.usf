@@ -32,6 +32,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float4 AccIrr = CenterIrr.a >= 0.5 ? CenterIrr * 1.4 : 0;
 	float AccAO = CenterIrr.a >= 0.5 ? CenterVis.a * 1.4 : 0;
+	float3 AccVis = CenterIrr.a >= 0.5 ? CenterVis.rgb * 1.4 : 0;
 	float W = CenterIrr.a >= 0.5 ? 1.4 : 0;
 
 	[unroll]
@@ -56,7 +57,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				}
 				float DistW = (abs(x) + abs(y) + abs(z) == 1) ? 0.85 : 0.45;
 				AccIrr += S * DistW;
-				AccAO += InVisibility.SampleLevel(PointClampSampler, UVW, 0).a * DistW;
+				float4 NeighborVis = InVisibility.SampleLevel(PointClampSampler, UVW, 0);
+				AccAO += NeighborVis.a * DistW;
+				AccVis += NeighborVis.rgb * DistW;
 				W += DistW;
 			}
 		}
@@ -73,7 +76,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	OutIrr.a = CenterIrr.a >= 0.5 ? CenterIrr.a : 1.0;
 	OutIrradiance[Voxel] = float4(clamp(OutIrr.rgb, 0.0, 16.0), OutIrr.a);
 
-	float4 OutVis = CenterVis.a > 0.0 ? CenterVis : float4(0.5, 0.5, 1.0, AccAO / W);
-	OutVis.a = saturate(AccAO / W);
+	float4 OutVis = float4(saturate(AccVis / W), saturate(AccAO / W));
 	OutVisibility[Voxel] = OutVis;
 }

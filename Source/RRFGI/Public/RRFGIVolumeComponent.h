@@ -56,6 +56,7 @@ public:
 	uint32 GetRealtimeLightRefreshId() const { return RealtimeLightRefreshId; }
 	void EnsureBakeId();
 	void AssignNewBakeId();
+	void ResetBakeForEditorDuplicate();
 	void RebuildBakePreview(const FRRFGIPreviewSettings& Preview);
 	bool StoreCapturedGI(const FRRFGIPreviewSettings& Preview);
 	void PollPreviewReadback(const FRRFGIPreviewSettings& Preview);
@@ -105,14 +106,14 @@ private:
 	UPROPERTY()
 	bool bBakedLightShadows = false;
 
-	/** In-memory bake. Super::Serialize writes this empty; the bytes go out as a raw payload so Save As cannot hit FByteBulkData. */
-	UPROPERTY()
+	/** In-memory bake. Not copied through editor duplicate/T3D (that path cannot carry megabytes of bytes). PIE still duplicates it. */
+	UPROPERTY(NonPIEDuplicateTransient, TextExportTransient)
 	TArray<uint8> SavedBakeBlob;
 
-	UPROPERTY()
+	UPROPERTY(NonPIEDuplicateTransient, TextExportTransient)
 	uint8 bHasBakeBulk = 0;
 
-	UPROPERTY()
+	UPROPERTY(NonPIEDuplicateTransient, TextExportTransient)
 	uint8 bHasCustomBakePayload = 0;
 
 	UPROPERTY()

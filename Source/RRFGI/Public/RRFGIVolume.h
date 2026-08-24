@@ -40,8 +40,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ShowOnlyInnerProperties))
 	FRRFGIBounceSettings Bounce;
 
+	/** GI add on top of Unreal lighting. Does not control baked occupancy shadows — those stay at any intensity. 1 is normal. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0"))
 	float IntensityScale = 1.0f;
+
+	/** How far past this volume's faces GI blends into a neighboring parent, in cm. Larger = no hard seam. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "40.0", ClampMax = "400.0", UIMin = "40.0", UIMax = "400.0", DisplayName = "Blend Fade (cm)"))
+	float BlendFadeCm = 220.0f;
 
 	/** Runtime cleanup only. 0 = sharp voxels, 1 = smooth. Change this live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0", ClampMax = "1.0"))
@@ -57,6 +62,34 @@ public:
 	/** Fake soft penumbra on hard deferred shadow *lighting* only (does not blur textures). 0 = off. Does not change Unreal light Source Radius. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "40.0"))
 	float RealtimeLightSoftness = 8.0f;
+
+	/** Darken unshadowed realtime lights using the baked occupancy-to-light mask. 0 = off. Recapture with Bake Light Shadows on. Live — no recapture. Does not raise GI intensity. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Baked Shadow Strength"))
+	float BakedShadowStrength = 0.9f;
+
+	/** Screen blur of the shadow mask, in pixels. Softens occupancy and screen-space umbra. Live — no recapture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "16.0", DisplayName = "Baked Shadow Blur"))
+	float BakedShadowBlur = 7.0f;
+
+	/** Realtime = screen-space light rays every frame. Cached = baked occupancy + (on Lowest) screen-space light shadows — UE has no shadow maps on Lowest. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (DisplayName = "Shadow Mode"))
+	ERRFGIShadowMode ShadowMode = ERRFGIShadowMode::CachedWorldSpace;
+
+	/** When Cached: recapture occupancy light shadows if scene lights move. Can hitch in the editor while dragging a light. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (DisplayName = "Recapture When Lights Move", EditCondition = "ShadowMode == ERRFGIShadowMode::CachedWorldSpace"))
+	bool bRecaptureShadowsWhenLightsMove = false;
+
+	/** Depth-buffer shadows from scene lights. On Lowest always used (no engine shadow maps). On High+Cached, ignored. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Screen Shadow Strength", EditCondition = "ShadowMode == ERRFGIShadowMode::RealtimeScreenSpace"))
+	float ScreenShadowStrength = 0.92f;
+
+	/** How far screen-space light rays march, in centimeters. Near steps stay dense — raising this extends reach without skipping furniture. Live. Ignored in Cached mode. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (ClampMin = "40.0", ClampMax = "800.0", DisplayName = "Screen Shadow Distance (cm)", EditCondition = "ShadowMode == ERRFGIShadowMode::RealtimeScreenSpace"))
+	float ScreenShadowDistanceCm = 280.0f;
+
+	/** In VR / stereo, thicken screen-space shadows so both eyes match better. Uncheck to use the same thin rays as desktop. Ignored in Cached mode. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime", meta = (DisplayName = "VR Thicker Screen Shadows", EditCondition = "ShadowMode == ERRFGIShadowMode::RealtimeScreenSpace"))
+	bool bVRThickerScreenShadows = true;
 
 	/** After a bake finishes, invalidate the plugin history once so realtime light contribution refreshes immediately. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime")
