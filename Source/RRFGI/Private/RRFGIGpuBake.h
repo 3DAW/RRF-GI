@@ -24,12 +24,12 @@ inline constexpr int32 RRFGIBakePathBytes = 256;
 inline constexpr int32 RRFGIBakeHeaderV3Bytes = RRFGIBakeHeaderV2Bytes + RRFGIBakeStateBytes + RRFGIBakePathBytes;
 inline constexpr int32 RRFGIBakeDenseHeaderBytes = RRFGIBakeHeaderV3Bytes + 8;
 
-inline constexpr int32 RRFGIMaxStoreBytes = 100 * 1024 * 1024;
+inline constexpr int32 RRFGIMaxStoreBytes = 280 * 1024 * 1024;
 
-/** Dense store copies two float16 volumes. Never above 100 MB; 512^3 is 2 GB and asserts. */
+/** Dense store copies two float16 volumes. 256^3 is ~268 MB. */
 inline bool RRFGIDenseStoreFits(int32 Dim)
 {
-	if (Dim < 8 || Dim > RRFGI_MAX_GPU_VOLUME_DIM)
+	if (Dim < 8 || Dim > RRFGI_MAX_SNAPSHOT_DIM)
 	{
 		return false;
 	}
@@ -43,7 +43,7 @@ inline void RRFGIPackStoredState(float Out[RRFGIBakeStateFloats], const FRRFGISt
 	FMemory::Memzero(Out, RRFGIBakeStateBytes);
 	Out[0] = static_cast<float>(S.Bake.Resolution);
 	Out[1] = static_cast<float>(static_cast<uint8>(S.Bake.Quality));
-	Out[2] = static_cast<float>(static_cast<uint8>(S.Bake.BakeDevice));
+	Out[2] = S.Bake.BakeSource == ERRFGIBakeSource::LumenSnapshot ? 2.0f : 1.0f;
 	Out[3] = static_cast<float>(S.Bake.MonteCarloSamples);
 	Out[4] = S.Bake.OcclusionRayLength;
 	Out[5] = S.Bake.AOContrast;
@@ -85,9 +85,10 @@ inline void RRFGIPackStoredState(float Out[RRFGIBakeStateFloats], const FRRFGISt
 
 inline void RRFGIUnpackStoredState(const float In[RRFGIBakeStateFloats], FRRFGIStoredVolumeState& S)
 {
-	S.Bake.Resolution = FMath::Clamp(FMath::RoundToInt(In[0]), 8, RRFGI_MAX_BAKE_RESOLUTION);
+	S.Bake.Resolution = FMath::Clamp(FMath::RoundToInt(In[0]), 8, RRFGI_MAX_SNAPSHOT_DIM);
 	S.Bake.Quality = static_cast<ERRFGIBakeQuality>(FMath::Clamp(FMath::RoundToInt(In[1]), 0, 3));
 	S.Bake.BakeDevice = ERRFGIBakeDevice::GPU;
+	S.Bake.BakeSource = FMath::RoundToInt(In[2]) >= 2 ? ERRFGIBakeSource::LumenSnapshot : ERRFGIBakeSource::GPU;
 	S.Bake.MonteCarloSamples = FMath::Clamp(FMath::RoundToInt(In[3]), 0, 64);
 	S.Bake.OcclusionRayLength = In[4];
 	S.Bake.AOContrast = In[5];

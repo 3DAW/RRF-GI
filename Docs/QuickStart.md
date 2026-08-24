@@ -1,6 +1,6 @@
 # RRF-GI Quick Start
 
-**Version 1.05** — Radiance Response Field Global Illumination for Unreal Engine 5.8, deferred renderer, Windows 64-bit.
+**Version 1.06** — Radiance Response Field Global Illumination for Unreal Engine 5.8, deferred renderer, Windows 64-bit.
 
 For the full feature list, project settings, bake options, packaging, and troubleshooting, see [UserGuide.md](UserGuide.md).
 
@@ -42,7 +42,7 @@ For the full feature list, project settings, bake options, packaging, and troubl
 
 2. **Select the volume** in the viewport or World Outliner.
 
-3. In the **Details** panel, under **RRF-GI**, click **Capture Fallback Field**.
+3. In the **Details** panel, under **RRF-GI**, set **Bake Source** to **GPU** or **Lumen Snapshot**, then click **Capture Fallback Field**.
 
 4. Wait for the progress notification in the bottom-right corner.  
    The viewport will update with indirect lighting while the bake runs.
@@ -51,7 +51,7 @@ For the full feature list, project settings, bake options, packaging, and troubl
    This serialises the volume into the level actor. **Save the level (`Ctrl+S`).**  
    The bake is now embedded in the map — packaged games load it without re-baking.
 
-Optional helpers (Place Actors): **RRFGI Detail Volume** (high-res extra shadows — recapture the parent after placing it), **RRFGI Block Volume** (dims GI; Amount / Fade compose the hole), **RRFGI Beacon Volume** (box emitter). Use **one** parent RRFGI Volume for the room. A second parent overlapping the first only overrides GI inside its own box; it does not add extra bounce from the first.
+Optional helpers (Place Actors): **RRFGI Detail Volume** (denser overlay — recapture it after the parent), **RRFGI Block Volume** (dims GI; Amount / Fade compose the hole), **RRFGI Beacon Volume** (box emitter). You can place more than one parent **RRFGI Volume**. They combine: the denser bake wins inside its box. **Volume Mix** on the parent (Combine / Average) controls that.
 
 ---
 

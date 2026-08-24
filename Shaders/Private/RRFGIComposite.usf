@@ -1,5 +1,5 @@
 // Copyright 2026 3DAW. All Rights Reserved.
-// Shader cache bump: 2026-08-23-lowest-lights-v3
+// Shader cache bump: 2026-08-24-keep-baked
 
 #include "/Engine/Public/Platform.ush"
 
@@ -26,6 +26,7 @@ Texture2D OccupancyTexture;
 Texture2D ScreenShadowTexture;
 float ScreenShadowStrength;
 uint bApplyScreenShadows;
+uint bLumenSnapshot;
 
 float3 Heatmap(float T)
 {
@@ -212,6 +213,32 @@ void MainPS(
 	{
 		Indirect = 0;
 		AO = 1;
+	}
+
+	if (bLumenSnapshot > 0 && DebugMode == 0)
+	{
+		if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
+		{
+			OutColor = float4(SceneColorRaw, 1);
+			return;
+		}
+		float VoxelLum = dot(Indirect, float3(0.2126, 0.7152, 0.0722));
+		if (VoxelLum < 1e-4 || AO < 0.02)
+		{
+			OutColor = float4(SceneColorRaw, 1);
+			return;
+		}
+		float3 Scene = SceneColorRaw;
+		float SceneLum = max(dot(Scene, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+		float AlbedoLum = max(dot(BaseColor, float3(0.2126, 0.7152, 0.0722)), 0.04);
+		float3 DiffuseGuess = BaseColor * (SceneLum / AlbedoLum);
+		float3 Spec = max(Scene - DiffuseGuess, 0.0);
+		float Fade = smoothstep(0.04, 0.92, saturate(AO));
+		float3 VoxelGi = clamp(Indirect, 0.0, 8.0) * BaseColor;
+		float3 Frozen = VoxelGi + Spec * 0.35;
+		float3 Result = lerp(Scene, Frozen, Fade);
+		OutColor = float4(all(isfinite(Result)) ? Result : Scene, 1);
+		return;
 	}
 
 	if (DebugMode > 0)

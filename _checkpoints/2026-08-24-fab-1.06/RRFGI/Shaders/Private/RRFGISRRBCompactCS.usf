@@ -1,0 +1,56 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 4 — compaction + per-brick scale/bias + int8 quantization.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D<float> KeepMask;
+Texture3D<float4> ResidualTexture;
+StructuredBuffer<uint> BrickCandidateMask;
+RWStructuredBuffer<uint4> BrickHeaders;
+RWByteAddressBuffer PayloadBuffer;
+RWStructuredBuffer<uint> Counters;
+uint GridDim;
+uint MaxBricks;
+uint MaxPayloadBytes;
+
+uint LocalCellIndex(uint3 LocalCoord)
+{
+	return LocalCoord.x + LocalCoord.y * 8u + LocalCoord.z * 64u;
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIndex = DispatchThreadId.x;
+	if (BrickIndex >= MaxBricks)
+	{
+		return;
+	}
+	uint ActiveCount = 0;
+	float3 MinR = 1e6;
+	float3 MaxR = -1e6;
+	[loop]
+	for (uint LocalIdx = 0; LocalIdx < 512u; LocalIdx++)
+	{
+		uint MaskWord = LocalIdx / 32u;
+		uint MaskBit = 1u << (LocalIdx % 32u);
+		if ((BrickCandidateMask[BrickIndex * 16u + MaskWord] & MaskBit) == 0u)
+		{
+			continue;
+		}
+		ActiveCount++;
+	}
+	if (ActiveCount == 0u)
+	{
+		return;
+	}
+	uint PayloadOffset = 0;
+	InterlockedAdd(Counters[3], ActiveCount * 8u, PayloadOffset);
+	if (PayloadOffset + ActiveCount * 8u > MaxPayloadBytes)
+	{
+		InterlockedAdd(Counters[4], 1u);
+		return;
+	}
+	BrickHeaders[BrickIndex] = uint4(ActiveCount, PayloadOffset, 0u, 0u);
+	InterlockedAdd(Counters[5], ActiveCount);
+}

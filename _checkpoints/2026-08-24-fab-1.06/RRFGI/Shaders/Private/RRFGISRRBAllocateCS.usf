@@ -1,0 +1,80 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 3 — bounded brick pool (simplified hash + atomic pool counter).
+
+#include "/Engine/Public/Platform.ush"
+
+static const uint SRRB_INVALID_BRICK = 0xFFFFFFFFu;
+
+Texture3D<float> KeepMask;
+RWStructuredBuffer<uint> HashTable;
+RWStructuredBuffer<uint> BrickCandidateMask;
+RWStructuredBuffer<uint> Counters;
+uint GridDim;
+uint MaxBricks;
+uint HashTableSize;
+
+uint HashBrickCoord(int3 BrickCoord)
+{
+	uint H = asuint(BrickCoord.x) * 73856093u ^ asuint(BrickCoord.y) * 19349663u ^ asuint(BrickCoord.z) * 83492791u;
+	return H % max(HashTableSize, 1u);
+}
+
+uint LocalCellIndex(uint3 LocalCoord)
+{
+	return LocalCoord.x + LocalCoord.y * 8u + LocalCoord.z * 64u;
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(GridDim, GridDim, GridDim)))
+	{
+		return;
+	}
+	if (KeepMask[DispatchThreadId] < 0.5)
+	{
+		return;
+	}
+	uint3 BrickCoord = DispatchThreadId / 8u;
+	uint3 LocalCoord = DispatchThreadId % 8u;
+	uint LocalIdx = LocalCellIndex(LocalCoord);
+	uint EncodedCoord = asuint(BrickCoord.x) | (asuint(BrickCoord.y) << 10) | (asuint(BrickCoord.z) << 20);
+
+	uint Slot = HashBrickCoord(BrickCoord);
+	uint BrickIndex = SRRB_INVALID_BRICK;
+	[loop]
+	for (uint Probe = 0; Probe < 8u; Probe++)
+	{
+		uint Idx = (Slot + Probe) % max(HashTableSize, 1u);
+		uint Prev = 0;
+		InterlockedCompareExchange(HashTable[Idx], SRRB_INVALID_BRICK, EncodedCoord, Prev);
+		if (Prev == SRRB_INVALID_BRICK || Prev == EncodedCoord)
+		{
+			if (Prev == SRRB_INVALID_BRICK)
+			{
+				uint NewIndex = 0;
+				InterlockedAdd(Counters[0], 1u, NewIndex);
+				if (NewIndex >= MaxBricks)
+				{
+					InterlockedAdd(Counters[2], 1u);
+					return;
+				}
+				BrickIndex = NewIndex;
+			}
+			else
+			{
+				BrickIndex = HashTable[Idx + HashTableSize];
+			}
+			break;
+		}
+	}
+	if (BrickIndex == SRRB_INVALID_BRICK || BrickIndex >= MaxBricks)
+	{
+		InterlockedAdd(Counters[2], 1u);
+		return;
+	}
+	uint MaskWord = LocalIdx / 32u;
+	uint MaskBit = 1u << (LocalIdx % 32u);
+	InterlockedOr(BrickCandidateMask[BrickIndex * 16u + MaskWord], MaskBit);
+	InterlockedAdd(Counters[1], 1u);
+}

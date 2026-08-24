@@ -1,0 +1,43 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint4> Voxels;
+RWTexture3D<float4> OutIrradiance;
+RWTexture3D<float4> OutVisibility;
+int3 VolumeDim;
+uint VoxelCount;
+
+float4 UnpackHalf4(uint Low, uint High)
+{
+	return float4(
+		f16tof32(Low),
+		f16tof32(Low >> 16),
+		f16tof32(High),
+		f16tof32(High >> 16));
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Index = DispatchThreadId.x;
+	if (Index >= VoxelCount)
+	{
+		return;
+	}
+
+	uint4 A = Voxels[Index * 2 + 0];
+	uint4 B = Voxels[Index * 2 + 1];
+	uint Linear = A.x;
+	int3 Voxel;
+	Voxel.x = int(Linear % uint(VolumeDim.x));
+	Voxel.y = int((Linear / uint(VolumeDim.x)) % uint(VolumeDim.y));
+	Voxel.z = int(Linear / uint(VolumeDim.x * VolumeDim.y));
+	if (any(Voxel < 0) || any(Voxel >= VolumeDim))
+	{
+		return;
+	}
+
+	OutIrradiance[Voxel] = UnpackHalf4(A.y, A.z);
+	OutVisibility[Voxel] = UnpackHalf4(A.w, B.x);
+}

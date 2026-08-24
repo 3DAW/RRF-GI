@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"Version": 106,
+	"VersionName": "1.06",
+	"FriendlyName": "RRF-GI",
+	"Description": "Radiance Response Field global illumination for Unreal Engine 5.8. GPU bake or Lumen snapshot, multi-volume combine, per-level persist, runtime evaluate, no ray-tracing cores. Code-only plugin; does not add project content.",
+	"Category": "Rendering",
+	"CreatedBy": "3DAW",
+	"CreatedByURL": "https://github.com/3DAW",
+	"DocsURL": "https://github.com/3DAW/RRF-GI/blob/main/Docs/UserGuide.md",
+	"MarketplaceURL": "",
+	"SupportURL": "https://github.com/3DAW/RRF-GI/issues",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "RRFGI",
+			"Type": "Runtime",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [ "Win64" ]
+		},
+		{
+			"Name": "RRFGIShaders",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformAllowList": [ "Win64" ]
+		}
+	]
+}

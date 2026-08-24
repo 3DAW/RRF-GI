@@ -48,12 +48,24 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "40.0", ClampMax = "400.0", UIMin = "40.0", UIMax = "400.0", DisplayName = "Blend Fade (cm)"))
 	float BlendFadeCm = 220.0f;
 
+	/** Overlapping volumes: Combine lets the denser bake win inside its box. Average mixes both and often looks like fighting. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (DisplayName = "Volume Mix"))
+	ERRFGIVolumeMix VolumeMix = ERRFGIVolumeMix::Combine;
+
 	/** Runtime cleanup only. 0 = sharp voxels, 1 = smooth. Change this live — no recapture. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float FilterStrength = 0.7f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI")
 	bool bEnabled = true;
+
+	/** Engine Lumen for the whole view. Off stops all Lumen rays. On lets Lumen light outside this volume. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (DisplayName = "Lumen"))
+	bool bLumen = true;
+
+	/** After bake: show the stored GI inside this box instead of live Lumen. The rest of the level still uses Lumen. Lumen still traces the full view (Unreal has no per-box ray cutoff); uncheck Lumen to stop all rays. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI", meta = (DisplayName = "Freeze inside volume", EditCondition = "bLumen"))
+	bool bFreezeInsideVolume = true;
 
 	/** When enabled, changing scene lights invalidates RRF-GI temporal history so the composite updates. Does not re-add deferred lights (that double-lit and washed the image). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Runtime")
@@ -128,6 +140,9 @@ public:
 	virtual void PostDuplicate(EDuplicateMode::Type DuplicateMode) override;
 	virtual void PostLoad() override;
 	virtual void PostRegisterAllComponents() override;
+#if WITH_EDITOR
+	virtual void PostEditImport() override;
+#endif
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override;
 	virtual void BeginPlay() override;

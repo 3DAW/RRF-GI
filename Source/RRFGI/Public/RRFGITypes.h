@@ -86,6 +86,13 @@ enum class ERRFGIBakeDevice : uint8
 };
 
 UENUM(BlueprintType)
+enum class ERRFGIBakeSource : uint8
+{
+	GPU UMETA(DisplayName = "GPU (plugin GI)"),
+	LumenSnapshot UMETA(DisplayName = "Lumen Snapshot (static)")
+};
+
+UENUM(BlueprintType)
 enum class ERRFGIBakeQuality : uint8
 {
 	Fast UMETA(DisplayName = "Fast (16 rays)"),
@@ -114,17 +121,23 @@ enum class ERRFGIDenoisePreset : uint8
 	Custom UMETA(DisplayName = "Custom")
 };
 
+#ifndef RRFGI_UI_MAX_RESOLUTION
+#define RRFGI_UI_MAX_RESOLUTION 4096
+#endif
 #ifndef RRFGI_MAX_BAKE_RESOLUTION
-#define RRFGI_MAX_BAKE_RESOLUTION 160
+#define RRFGI_MAX_BAKE_RESOLUTION RRFGI_UI_MAX_RESOLUTION
 #endif
 #ifndef RRFGI_MAX_GPU_VOLUME_DIM
 #define RRFGI_MAX_GPU_VOLUME_DIM 160
+#endif
+#ifndef RRFGI_MAX_SNAPSHOT_DIM
+#define RRFGI_MAX_SNAPSHOT_DIM 256
 #endif
 #ifndef RRFGI_MAX_OCCUPANCY_DIM
 #define RRFGI_MAX_OCCUPANCY_DIM 256
 #endif
 #ifndef RRFGI_MAX_DETAIL_VOLUMES
-#define RRFGI_MAX_DETAIL_VOLUMES 4
+#define RRFGI_MAX_DETAIL_VOLUMES 8
 #endif
 #ifndef RRFGI_MAX_BLOCK_VOLUMES
 #define RRFGI_MAX_BLOCK_VOLUMES 8
@@ -136,6 +149,19 @@ enum class ERRFGIDenoisePreset : uint8
 inline int32 RRFGIRequestedBakeDim(int32 Resolution)
 {
 	return FMath::Clamp(Resolution, 8, RRFGI_MAX_BAKE_RESOLUTION);
+}
+
+inline FString RRFGIBakedGridLabel(int32 Requested, int32 Actual)
+{
+	if (Actual <= 0)
+	{
+		return TEXT("—");
+	}
+	if (Requested != Actual)
+	{
+		return FString::Printf(TEXT("%d³ (requested %d)"), Actual, Requested);
+	}
+	return FString::Printf(TEXT("%d³"), Actual);
 }
 
 inline int32 RRFGIGpuVolumeDim(int32 Resolution)
@@ -299,6 +325,14 @@ enum class ERRFGICompositeMode : uint8
 	Multiply UMETA(DisplayName = "Multiply")
 };
 
+/** How overlapping RRF-GI volumes mix with each other. Live — no recapture. */
+UENUM(BlueprintType)
+enum class ERRFGIVolumeMix : uint8
+{
+	Combine UMETA(DisplayName = "Combine (finer replaces coarser)"),
+	Average UMETA(DisplayName = "Average (can look like they fight)")
+};
+
 USTRUCT(BlueprintType)
 struct RRFGI_API FRRFGIBounceSettings
 {
@@ -334,12 +368,20 @@ struct RRFGI_API FRRFGIBakeSettings
 	UPROPERTY(VisibleAnywhere, Category = "RRF-GI|Bake", meta = (DisplayName = "Saved File Size"))
 	FString SavedFileSize = TEXT("Not stored");
 
-	/** Voxel grid quality. 2048 is max quality. The GPU grid is capped so Store GI stays under 100 MB (same as before). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "8", ClampMax = "2048", UIMin = "8", UIMax = "2048"))
-	int32 Resolution = 64;
+	/** Grid actually captured. 4096³ cannot be stored densely; snapshot store max is 256³ (~268 MB). */
+	UPROPERTY(VisibleAnywhere, Category = "RRF-GI|Bake", meta = (DisplayName = "Baked Grid"))
+	FString BakedGrid = TEXT("—");
+
+	/** Requested cells per axis. Capture snaps to what fits in memory (256³ snapshot / GPU world cap). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (ClampMin = "8", ClampMax = "4096", UIMin = "8", UIMax = "4096", DisplayName = "Voxel Grid"))
+	int32 Resolution = 256;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake")
 	ERRFGIBakeQuality Quality = ERRFGIBakeQuality::Balanced;
+
+	/** GPU = plugin voxel GI. Lumen Snapshot = freeze Lumen-lit SceneColor into the volume (static; live lights come later). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RRF-GI|Bake", meta = (DisplayName = "Bake Source"))
+	ERRFGIBakeSource BakeSource = ERRFGIBakeSource::GPU;
 
 	/** Kept for old bake files. Capture is GPU-only. */
 	UPROPERTY()

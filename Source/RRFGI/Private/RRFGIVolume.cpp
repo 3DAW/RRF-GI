@@ -67,7 +67,7 @@ ARRFGIVolume::ARRFGIVolume()
 bool ARRFGIVolume::ShouldTickIfViewportsOnly() const
 {
 	return bShowBakePreview
-		|| (ResponseField && (ResponseField->HasPendingPreview() || !ResponseField->HasGpuData()));
+		|| (ResponseField && (ResponseField->HasPendingPreview() || ResponseField->HasPendingGpuUpload() || !ResponseField->HasGpuData()));
 }
 
 void ARRFGIVolume::Tick(float DeltaSeconds)
@@ -78,6 +78,7 @@ void ARRFGIVolume::Tick(float DeltaSeconds)
 	{
 		if (ResponseField)
 		{
+			ResponseField->PollPendingGpuUpload();
 			ResponseField->PollPreviewReadback(PreviewSettings);
 			if (!ResponseField->HasGpuData())
 			{
@@ -110,11 +111,30 @@ void ARRFGIVolume::PostActorCreated()
 void ARRFGIVolume::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 {
 	Super::PostDuplicate(DuplicateMode);
-	if (ResponseField && DuplicateMode != EDuplicateMode::PIE)
+	if (DuplicateMode == EDuplicateMode::PIE)
+	{
+		return;
+	}
+	if (ResponseField)
 	{
 		ResponseField->ResetBakeForEditorDuplicate();
 	}
+	SavedGIFileSize = TEXT("Not stored");
+	BakeSettings.SavedFileSize = SavedGIFileSize;
 }
+
+#if WITH_EDITOR
+void ARRFGIVolume::PostEditImport()
+{
+	Super::PostEditImport();
+	if (ResponseField)
+	{
+		ResponseField->ResetBakeForEditorDuplicate();
+	}
+	SavedGIFileSize = TEXT("Not stored");
+	BakeSettings.SavedFileSize = SavedGIFileSize;
+}
+#endif
 
 void ARRFGIVolume::PostLoad()
 {
@@ -205,6 +225,11 @@ void ARRFGIVolume::CaptureFallbackField()
 	if (!Box.IsValid || Box.GetExtent().GetAbsMin() < 1.0f)
 	{
 		UE_LOG(LogRRFGI, Warning, TEXT("RRF-GI: skip capture on %s, volume bounds are invalid."), *GetName());
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Red,
+				TEXT("RRF-GI: this volume has invalid bounds. Scale the box, then capture again."));
+		}
 		return;
 	}
 
@@ -215,6 +240,10 @@ void ARRFGIVolume::CaptureFallbackField()
 		ResponseField->Modify();
 	}
 	ResponseField->CaptureFallbackField(Box, BakeSettings, PreviewSettings);
+	BakeSettings.BakedGrid = RRFGIBakedGridLabel(BakeSettings.Resolution, ResponseField->GetResolution().X);
+#if WITH_EDITOR
+	RefreshSavedGIFileSize(true);
+#endif
 	if (ResponseField->HasGpuData() && bRefreshRealtimeLightsAfterBake)
 	{
 		ResponseField->RequestRealtimeLightRefresh();
@@ -230,12 +259,25 @@ void ARRFGIVolume::CaptureFallbackField()
 		}
 	}
 
+	const bool bOk = ResponseField->HasGpuData() || ResponseField->HasSavedBake();
 	const FIntVector Dims = ResponseField->GetResolution();
-	UE_LOG(LogRRFGI, Display, TEXT("RRF-GI captured fallback field %dx%dx%d on %s"), Dims.X, Dims.Y, Dims.Z, *GetName());
-	if (GEngine)
+	if (bOk)
 	{
-		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Green,
-			FString::Printf(TEXT("RRF-GI captured %dx%dx%d. Save the level (or Store GI) so it survives reopen."), Dims.X, Dims.Y, Dims.Z));
+		UE_LOG(LogRRFGI, Display, TEXT("RRF-GI captured fallback field %dx%dx%d on %s"), Dims.X, Dims.Y, Dims.Z, *GetName());
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Green,
+				FString::Printf(TEXT("RRF-GI captured %dx%dx%d on %s. Store GI, then save the level."), Dims.X, Dims.Y, Dims.Z, *GetName()));
+		}
+	}
+	else
+	{
+		UE_LOG(LogRRFGI, Warning, TEXT("RRF-GI capture produced no bake on %s."), *GetName());
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 8.0f, FColor::Red,
+				FString::Printf(TEXT("RRF-GI capture failed on %s. Check Output Log."), *GetName()));
+		}
 	}
 }
 
@@ -316,6 +358,14 @@ void ARRFGIVolume::StoreGI()
 #if WITH_EDITOR
 void ARRFGIVolume::RefreshSavedGIFileSize(bool bRefreshDetails)
 {
+	if (ResponseField)
+	{
+		const int32 Actual = ResponseField->GetResolution().X;
+		if (Actual > 0 && (ResponseField->HasGpuData() || ResponseField->HasSavedBake()))
+		{
+			BakeSettings.BakedGrid = RRFGIBakedGridLabel(BakeSettings.Resolution, Actual);
+		}
+	}
 	if (ResponseField && ResponseField->HasSavedBake())
 	{
 		const float Mb = ResponseField->GetSavedBlobBytes() / (1024.0f * 1024.0f);
@@ -337,17 +387,21 @@ void ARRFGIVolume::RefreshSavedGIFileSize(bool bRefreshDetails)
 
 void ARRFGIVolume::EnsureDefaultBrush()
 {
+	if (GetBrushComponent() && GetBrushComponent()->Brush)
+	{
+		return;
+	}
 	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
 	{
 		return;
 	}
 
 	UWorld* World = GetWorld();
-	if (!World || World->bIsTearingDown)
+	if (!World || World->bIsTearingDown || World->WorldType != EWorldType::Editor)
 	{
 		return;
 	}
-	if (!GetBrushComponent())
+	if (!GetBrushComponent() || HasAnyFlags(RF_NeedPostLoad | RF_NeedPostLoadSubobjects | RF_BeginDestroyed))
 	{
 		return;
 	}
@@ -361,7 +415,7 @@ void ARRFGIVolume::EnsureDefaultBrush()
 	UCubeBuilder* Builder = NewObject<UCubeBuilder>();
 	BrushBuilder = DuplicateObject<UBrushBuilder>(Builder, this);
 	Builder->Build(World, this);
-	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
+	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0 && GetBrushComponent()->Brush == Brush)
 	{
 		FBSPOps::csgPrepMovingBrush(this);
 	}

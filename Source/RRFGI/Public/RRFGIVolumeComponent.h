@@ -36,22 +36,25 @@ public:
 	virtual void PreSave(FObjectPreSaveContext ObjectSaveContext) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
-	void CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview);
+	void CaptureFallbackField(const FBox& WorldBounds, const FRRFGIBakeSettings& Settings, const FRRFGIPreviewSettings& Preview, bool bHighResDetail = false);
 
 	FBox GetWorldBounds() const;
 	FBox GetEvaluateBounds() const;
 	FIntVector GetResolution() const { return Resolution; }
 	bool HasGpuData() const { return bHasGpuData; }
+	bool HasPendingGpuUpload() const { return PendingVolumeUpload.IsValid(); }
+	bool IsLumenSnapshot() const { return bLumenSnapshotBake; }
 	bool HasBakedLightShadows() const { return bBakedLightShadows; }
 	bool HasSavedBake() const;
 	int32 GetSavedVoxelCount() const;
-	int32 GetSavedBlobBytes() const { return SavedBakeBlob.Num(); }
+	int32 GetSavedBlobBytes() const;
 	float GetIntensityScale() const { return IntensityScale; }
 	const TArray<FRRFGIBakePreviewPoint>& GetBakePreview() const { return BakePreview; }
 
 	void SetIntensityScale(float InScale) { IntensityScale = InScale; }
 	void RestoreGpuFromSaved();
 	void RequestGpuRestore();
+	void PollPendingGpuUpload();
 	void RequestRealtimeLightRefresh();
 	uint32 GetRealtimeLightRefreshId() const { return RealtimeLightRefreshId; }
 	void EnsureBakeId();
@@ -59,6 +62,7 @@ public:
 	void ResetBakeForEditorDuplicate();
 	void RebuildBakePreview(const FRRFGIPreviewSettings& Preview);
 	bool StoreCapturedGI(const FRRFGIPreviewSettings& Preview);
+	bool StoreDenseCpu(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility);
 	void PollPreviewReadback(const FRRFGIPreviewSettings& Preview);
 	bool HasPendingPreview() const { return PreviewIrrReadback.IsValid() || PendingPreviewCopy.IsValid(); }
 	bool LoadExternalBakeIfNeeded();
@@ -72,7 +76,7 @@ public:
 
 private:
 	void ReleaseGpuData();
-	void UploadVolume_RenderThread(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, FIntVector Dims);
+	void UploadVolume_RenderThread(const TArray<FFloat16Color>& Irradiance, const TArray<FFloat16Color>& Visibility, FIntVector Dims, bool bWaitForGpu = true);
 	void ScatterSavedVoxels(TArray<FFloat16Color>& OutIrradiance, TArray<FFloat16Color>& OutVisibility) const;
 	void PackSavedBakeBlob();
 	bool UnpackSavedBakeBlob();
@@ -121,11 +125,11 @@ private:
 
 	FByteBulkData SavedBakeBulk;
 
-	/** Stable per-volume id. Actor labels can match across maps; this file name cannot. */
-	UPROPERTY()
+	/** Stable per-volume file id. Not copied on alt-drag / duplicate so the new actor gets its own bake. */
+	UPROPERTY(DuplicateTransient)
 	FGuid BakeId;
 
-	UPROPERTY()
+	UPROPERTY(DuplicateTransient)
 	FString StoredBakeRelativePath;
 
 	UPROPERTY()
@@ -144,6 +148,7 @@ private:
 
 	float IntensityScale = 1.0f;
 	bool bHasGpuData = false;
+	bool bLumenSnapshotBake = false;
 	uint32 RealtimeLightRefreshId = 1;
 	TArray<FFloat16Color> PreviewGridIrradiance;
 	TArray<FFloat16Color> PreviewGridVisibility;
@@ -151,6 +156,14 @@ private:
 	int32 PreviewReadbackCount = 0;
 	TSharedPtr<FRHIGPUBufferReadback> PreviewIrrReadback;
 	TSharedPtr<FRHIGPUBufferReadback> PreviewVisReadback;
+
+	struct FPendingVolumeUpload
+	{
+		FTextureRHIRef IrradianceRHI;
+		FTextureRHIRef VisibilityRHI;
+		int32 bDone = 0;
+	};
+	TSharedPtr<FPendingVolumeUpload> PendingVolumeUpload;
 
 	struct FPreviewCopy
 	{

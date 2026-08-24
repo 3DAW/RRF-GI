@@ -1,0 +1,164 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// Shader cache bump: 2026-08-24-keep-baked
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+RWTexture2D<float4> OutIndirect;
+
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
+float3 CameraWorldPos;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+int2 TextureSize;
+float ContactRadius;
+float ContactFalloff;
+float AOContrast;
+float ContactSoftness;
+uint bLumenSnapshot;
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 ScreenUV = (float2(PixelCoord) + 0.5 - ViewRectMin) * InvViewSize;
+	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+float Hash12(float2 P)
+{
+	return frac(sin(dot(P, float2(127.1, 311.7))) * 43758.5453);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+	if (any(DispatchThreadId.xy < uint2(ViewRectMin)) || any((float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize >= 1.0))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
+	float4 Indirect = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
+		return;
+	}
+
+	float3 Normal = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6 || !all(isfinite(Indirect.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
+		return;
+	}
+	Normal = normalize(Normal);
+	float3 WorldPos = ReconstructWorldPosition(DispatchThreadId.xy, DeviceZ);
+	float ViewDist = length(WorldPos - CameraWorldPos);
+	float CloseFade = saturate((ViewDist - 55.0) / 70.0);
+
+	if (CloseFade <= 1e-3)
+	{
+		// Do not pass voxel occupancy through as crease AO. Close-up that
+		// double-darkens walls (occupancy umbra + crease from the same Shade).
+		OutIndirect[DispatchThreadId.xy] = float4(max(Indirect.rgb, 0.0), 1.0);
+		return;
+	}
+
+	float SoftAmt = saturate(ContactSoftness / 8.0);
+	// Keep soft contact through the room; only taper past ~12m to avoid far ghosting.
+	float DistFade = saturate(1.0 - (ViewDist - 1200.0) / 1800.0);
+	SoftAmt *= lerp(0.4, 1.0, DistFade);
+	// Close-up: a large world/pixel radius turns into concentric SSAO rings.
+	float CloseScale = saturate((ViewDist - 55.0) / 280.0);
+	float WorldRadius = max(ContactRadius, 8.0) * lerp(1.0, 1.45, SoftAmt) * lerp(0.32, 1.0, CloseScale);
+	float Noise = frac(52.9829189 * frac(0.06711056 * float(DispatchThreadId.x) + 0.00583715 * float(DispatchThreadId.y)));
+	float Cavity = 0.0;
+	float WeightSum = 0.0;
+
+	const int Directions = 8;
+	const int Steps = 4;
+	[unroll]
+	for (int d = 0; d < Directions; d++)
+	{
+		float Angle = (float(d) + Noise) * 6.2831853 / float(Directions);
+		float2 Dir = float2(cos(Angle), sin(Angle));
+		[unroll]
+		for (int s = 1; s <= Steps; s++)
+		{
+			float PixelRadius = (float(s) / float(Steps)) * lerp(8.0, 28.0, saturate(WorldRadius / 160.0));
+			PixelRadius *= lerp(1.0, 2.35, SoftAmt) * lerp(0.4, 1.0, CloseScale);
+			// Softness jitter spreads samples into a penumbra disc.
+			float Jitter = lerp(0.0, 0.55, SoftAmt) * lerp(0.25, 1.0, CloseScale) * (Hash12(float2(DispatchThreadId.xy) + float2(d, s) * 17.1) - 0.5);
+			int2 SamplePixel = int2(DispatchThreadId.xy) + int2(round(Dir * PixelRadius * (1.0 + Jitter)));
+			float2 SampleViewport = (float2(SamplePixel) + 0.5 - ViewRectMin) * InvViewSize;
+			// Off-screen = no blocker (do not skip: skipping makes the remaining
+			// hits look like a wall and paints a dark camera frame).
+			if (any(SamplePixel < 0) || any(SamplePixel >= TextureSize) ||
+				any(SampleViewport < 0.0) || any(SampleViewport > 1.0))
+			{
+				WeightSum += 1.0;
+				continue;
+			}
+			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
+			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
+			if (SampleZ <= 0.0 || SampleZ >= 1.0)
+			{
+				continue;
+			}
+
+			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
+			float3 VectorToSample = SamplePos - WorldPos;
+			float Distance = length(VectorToSample);
+			if (Distance < 1.5 || Distance > WorldRadius)
+			{
+				continue;
+			}
+
+			float PlaneDist = dot(VectorToSample, Normal);
+			if (abs(PlaneDist) < max(2.0, Distance * lerp(0.1, 0.04, SoftAmt)))
+			{
+				continue;
+			}
+
+			float3 SampleDir = VectorToSample / Distance;
+			float Horizon = saturate(dot(Normal, SampleDir) - lerp(0.04, 0.01, SoftAmt));
+			float Soft = saturate(1.0 - Distance / WorldRadius);
+			float FalloffExp = lerp(max(ContactFalloff, 0.25), 0.45, SoftAmt);
+			Soft = pow(Soft, FalloffExp);
+			Cavity += Horizon * Soft;
+			WeightSum += Soft;
+		}
+	}
+
+	float ScreenAO = 1.0;
+	if (WeightSum > 1e-4)
+	{
+		ScreenAO = saturate(1.0 - (Cavity / WeightSum) * lerp(1.15, 0.95, SoftAmt));
+	}
+	float ContrastExp = lerp(max(AOContrast, 0.5), 1.0, SoftAmt * 0.75);
+	ScreenAO = pow(ScreenAO, ContrastExp);
+	ScreenAO = lerp(1.0, ScreenAO, CloseFade);
+	ScreenAO = lerp(ScreenAO, 1.0, lerp(0.08, 0.02, SoftAmt));
+
+	float CombinedAO = ScreenAO;
+	float3 Result = max(Indirect.rgb, 0.0);
+	if (bLumenSnapshot > 0)
+	{
+		float3 Frozen = max(Indirect.rgb, 0.0) * lerp(1.0, CombinedAO, 0.55);
+		OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Frozen)) ? Frozen : 0.0, saturate(Indirect.a));
+		return;
+	}
+	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Result)) ? Result : 0.0, CombinedAO);
+}

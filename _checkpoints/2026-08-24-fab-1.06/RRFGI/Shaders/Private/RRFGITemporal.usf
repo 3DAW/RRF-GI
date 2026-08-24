@@ -1,0 +1,137 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D CurrentIndirect;
+Texture2D HistoryIndirect;
+Texture2D SceneDepthTexture;
+SamplerState LinearClampSampler;
+SamplerState PointClampSampler;
+RWTexture2D<float4> OutIndirect;
+
+float4x4 ClipToTranslatedWorld;
+float4x4 PrevTranslatedWorldToClip;
+float3 PreViewTranslation;
+float3 PrevPreViewTranslation;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+float2 ViewSize;
+int2 TextureSize;
+float TemporalAlpha;
+uint bValidHistory;
+
+float3 ReconstructWorldPosition(float2 ViewportUV, float DeviceZ)
+{
+	float2 ClipXY = ViewportUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+	if (any(DispatchThreadId.xy < uint2(ViewRectMin)) || any((float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize >= 1.0))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5) * InvTextureSize;
+	float4 Current = CurrentIndirect.SampleLevel(PointClampSampler, UV, 0);
+	if (!all(isfinite(Current.rgb)))
+	{
+		Current = float4(0, 0, 0, Current.a);
+	}
+
+	if (bValidHistory == 0)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	// Screen-border pixels ghost badly under camera motion — prefer current.
+	float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize;
+	float Border = min(min(ViewportUV.x, ViewportUV.y), min(1.0 - ViewportUV.x, 1.0 - ViewportUV.y));
+	if (Border < 0.04)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	float2 HistoryUV = UV;
+	float MotionPx = 0.0;
+	float CameraShift = length(PreViewTranslation - PrevPreViewTranslation);
+	if (DeviceZ > 0.0 && DeviceZ < 1.0)
+	{
+		float3 WorldPos = ReconstructWorldPosition(ViewportUV, DeviceZ);
+		float4 PrevClip = mul(float4(WorldPos + PrevPreViewTranslation, 1.0), PrevTranslatedWorldToClip);
+		if (PrevClip.w > 1e-4)
+		{
+			float2 PrevViewport = PrevClip.xy / PrevClip.w * float2(0.5, -0.5) + 0.5;
+			HistoryUV = (ViewRectMin + PrevViewport * ViewSize) * InvTextureSize;
+			MotionPx = length((HistoryUV - UV) / max(InvTextureSize, 1e-6));
+		}
+	}
+
+	// Hard reject on modest pans. 48px / 120cm left last-frame AO glued to walls.
+	if (any(HistoryUV < 0.0) || any(HistoryUV > 1.0) || MotionPx > 22.0 || CameraShift > 40.0)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float2 HistoryViewport = (HistoryUV / max(InvTextureSize, 1e-6) - ViewRectMin) * InvViewSize;
+	float HistoryBorder = min(min(HistoryViewport.x, HistoryViewport.y), min(1.0 - HistoryViewport.x, 1.0 - HistoryViewport.y));
+	if (HistoryBorder < 0.03)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float4 History = HistoryIndirect.SampleLevel(PointClampSampler, HistoryUV, 0);
+	if (!all(isfinite(History.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float HistoryZ = SceneDepthTexture.SampleLevel(PointClampSampler, HistoryUV, 0).r;
+	if (abs(HistoryZ - DeviceZ) > 0.012)
+	{
+		OutIndirect[DispatchThreadId.xy] = Current;
+		return;
+	}
+
+	float3 MinC = Current.rgb;
+	float3 MaxC = Current.rgb;
+	[unroll]
+	for (int y = -1; y <= 1; y++)
+	{
+		[unroll]
+		for (int x = -1; x <= 1; x++)
+		{
+			float2 NeighborUV = UV + float2(x, y) * InvTextureSize;
+			float3 Neighbor = CurrentIndirect.SampleLevel(PointClampSampler, NeighborUV, 0).rgb;
+			MinC = min(MinC, Neighbor);
+			MaxC = max(MaxC, Neighbor);
+		}
+	}
+
+	float Lum = dot(Current.rgb, float3(0.2126, 0.7152, 0.0722));
+	float Pad = lerp(0.04, 0.008, saturate(Lum * 8.0));
+	float3 HistoryRGB = clamp(History.rgb, MinC - Pad, MaxC + Pad);
+	float ColorReject = saturate(length(History.rgb - Current.rgb) * lerp(0.35, 0.9, saturate(Lum * 4.0)));
+	float AOReject = saturate(abs(History.a - Current.a) * 2.2);
+	// Any camera move must drop history. 88% last-frame GI is the "water" on pans.
+	float MotionReject = saturate(MotionPx / 3.0);
+	float CameraReject = saturate(CameraShift / 6.0);
+	float Alpha = max(max(TemporalAlpha, 0.12), max(ColorReject * 0.4, max(AOReject * 0.55, max(MotionReject, CameraReject))));
+	Alpha = saturate(Alpha);
+	float AO = lerp(History.a, Current.a, max(Alpha, MotionReject));
+	OutIndirect[DispatchThreadId.xy] = float4(lerp(HistoryRGB, Current.rgb, Alpha), saturate(AO));
+}

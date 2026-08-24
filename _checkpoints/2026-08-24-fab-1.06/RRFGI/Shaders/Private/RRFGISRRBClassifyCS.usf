@@ -1,0 +1,39 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 2 — error / keep-mask classification.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D<float4> ResidualTexture;
+RWTexture3D<float> KeepMask;
+uint GridDim;
+float ErrorThreshold;
+
+float SafeLuminance(float3 C)
+{
+	return dot(max(C, 0.0), float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SafeNormalizeColor(float3 C)
+{
+	float L = SafeLuminance(C);
+	return L > 1e-5 ? C / L : float3(0, 0, 0);
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(GridDim, GridDim, GridDim)))
+	{
+		return;
+	}
+	float4 Cell = ResidualTexture[DispatchThreadId];
+	float3 Residual = Cell.rgb;
+	float Valid = Cell.a;
+	float LuminanceError = abs(length(Residual));
+	float3 RefChroma = SafeNormalizeColor(Residual + float3(0.35, 0.35, 0.35));
+	float3 BaseChroma = SafeNormalizeColor(float3(0.35, 0.35, 0.35));
+	float ChromaError = length(RefChroma - BaseChroma);
+	float Error = 0.7 * LuminanceError + 0.3 * ChromaError;
+	bool Keep = Valid > 0.5 && Error > ErrorThreshold;
+	KeepMask[DispatchThreadId] = Keep ? 1.0 : 0.0;
+}

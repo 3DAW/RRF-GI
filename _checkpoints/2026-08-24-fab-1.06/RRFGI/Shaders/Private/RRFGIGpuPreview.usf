@@ -1,0 +1,48 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D IrradianceVolume;
+Texture3D VisibilityVolume;
+RWStructuredBuffer<float4> OutPreviewIrradiance;
+RWStructuredBuffer<float4> OutPreviewVisibility;
+int3 VolumeDim;
+int PreviewDim;
+int PreviewStride;
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(PreviewDim, PreviewDim, PreviewDim)))
+	{
+		return;
+	}
+
+	int3 Base = min(int3(DispatchThreadId) * PreviewStride, VolumeDim - 1);
+	float4 Irr = IrradianceVolume.Load(int4(Base, 0));
+	float4 Vis = VisibilityVolume.Load(int4(Base, 0));
+	int Search = clamp(PreviewStride, 1, 8);
+	[loop]
+	for (int z = 0; z < Search && Irr.a < 0.5; z++)
+	{
+		[loop]
+		for (int y = 0; y < Search && Irr.a < 0.5; y++)
+		{
+			[loop]
+			for (int x = 0; x < Search && Irr.a < 0.5; x++)
+			{
+				int3 Voxel = min(Base + int3(x, y, z), VolumeDim - 1);
+				float4 Candidate = IrradianceVolume.Load(int4(Voxel, 0));
+				if (Candidate.a >= 0.5)
+				{
+					Irr = Candidate;
+					Vis = VisibilityVolume.Load(int4(Voxel, 0));
+				}
+			}
+		}
+	}
+
+	uint Index = DispatchThreadId.x + DispatchThreadId.y * uint(PreviewDim) + DispatchThreadId.z * uint(PreviewDim * PreviewDim);
+	OutPreviewIrradiance[Index] = Irr;
+	OutPreviewVisibility[Index] = Vis;
+}

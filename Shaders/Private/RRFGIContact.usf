@@ -1,4 +1,5 @@
 // Copyright 2026 3DAW. All Rights Reserved.
+// Shader cache bump: 2026-08-24-keep-baked
 
 #include "/Engine/Public/Platform.ush"
 
@@ -19,6 +20,7 @@ float ContactRadius;
 float ContactFalloff;
 float AOContrast;
 float ContactSoftness;
+uint bLumenSnapshot;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 {
@@ -152,5 +154,11 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float CombinedAO = ScreenAO;
 	float3 Result = max(Indirect.rgb, 0.0);
+	if (bLumenSnapshot > 0)
+	{
+		float3 Frozen = max(Indirect.rgb, 0.0) * lerp(1.0, CombinedAO, 0.55);
+		OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Frozen)) ? Frozen : 0.0, saturate(Indirect.a));
+		return;
+	}
 	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Result)) ? Result : 0.0, CombinedAO);
 }

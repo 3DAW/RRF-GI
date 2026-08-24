@@ -68,6 +68,7 @@ private:
 		uint32 BlockCount = 0;
 		float RegionFadeCm = RRFGI_REGION_FADE_CM;
 		float VolumeIntensity = 1.0f;
+		uint32 VolumeMixMode = 0;
 		FVector3f VolumeWorldMin = FVector3f::ZeroVector;
 		FVector3f VolumeWorldSize = FVector3f::OneVector;
 		FVector3f VolumeDimensions = FVector3f(32.0f, 32.0f, 32.0f);
@@ -109,6 +110,7 @@ private:
 		float BakedShadowStrength = 0.75f;
 		float BakedShadowBlur = 3.0f;
 		bool bApplyBakedShadows = false;
+		bool bLumenSnapshot = false;
 		float Bounce1 = 0.45f;
 		float Bounce2 = 0.32f;
 		float Bounce3 = 0.18f;
@@ -172,6 +174,8 @@ private:
 	float BakedShadowStrength = 0.75f;
 	float BakedShadowBlur = 3.0f;
 	bool bApplyBakedShadows = false;
+	bool bLumenSnapshot = false;
+	bool bSkipPluginGi = false;
 	float Bounce1 = 0.45f;
 	float Bounce2 = 0.32f;
 	float Bounce3 = 0.18f;
@@ -207,6 +211,7 @@ private:
 	uint32 BlockCount = 0;
 	float RegionFadeCm = RRFGI_REGION_FADE_CM;
 	float VolumeIntensity = 1.0f;
+	uint32 VolumeMixMode = 0;
 
 	struct FHistory
 	{

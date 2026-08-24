@@ -30,22 +30,20 @@ public:
 		return ViewExtension;
 	}
 
-	/** Recompile RRF-GI global shaders, flush bound states, and reset GI history. */
-	void RecompileShadersForLowest();
+	/** Recompile RRF-GI global shaders. bWait blocks (console only). Automatic paths must not wait. */
+	void RecompileShadersForLowest(bool bWait = true);
 
 private:
 	void RegisterSettings();
 	void UnregisterSettings();
 	void RegisterViewExtension();
 	void OnScalabilitySettingsChanged(const Scalability::FQualityLevels& QualityLevels);
-	void OnPostWorldInitialization(UWorld* World, const UWorld::InitializationValues IVS);
 	void QueueRecompileForLowest();
 	bool TickQueuedRecompile(float DeltaTime);
 	static bool IsLowestQuality(const Scalability::FQualityLevels& QualityLevels);
 
 	TSharedPtr<FRRFGIViewExtension, ESPMode::ThreadSafe> ViewExtension;
 	FDelegateHandle ScalabilityChangedHandle;
-	FDelegateHandle WorldInitHandle;
 	FTSTicker::FDelegateHandle RecompileTickerHandle;
 	bool bLastQualityWasLowest = false;
 	bool bRecompileQueued = false;

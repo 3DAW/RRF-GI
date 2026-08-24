@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 105,
-	"VersionName": "1.05",
+	"Version": 106,
+	"VersionName": "1.06",
 	"FriendlyName": "RRF-GI",
-	"Description": "Radiance Response Field global illumination for Unreal Engine 5.8. GPU bake, per-level persist, runtime evaluate, no ray-tracing cores. Code-only plugin; does not add project content.",
+	"Description": "Radiance Response Field global illumination for Unreal Engine 5.8. GPU bake or Lumen snapshot, multi-volume combine, per-level persist, runtime evaluate, no ray-tracing cores. Code-only plugin; does not add project content.",
 	"Category": "Rendering",
 	"CreatedBy": "3DAW",
 	"CreatedByURL": "https://github.com/3DAW",

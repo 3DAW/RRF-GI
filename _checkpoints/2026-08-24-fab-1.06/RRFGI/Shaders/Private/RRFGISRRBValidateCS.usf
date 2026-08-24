@@ -1,0 +1,28 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+// SRRB Phase 5 — GPU reconstruction validation (statistics only).
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D<float4> ResidualTexture;
+Texture3D<float> KeepMask;
+RWStructuredBuffer<uint> StatsBuffer;
+uint GridDim;
+uint MaxBricks;
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(GridDim, GridDim, GridDim)))
+	{
+		return;
+	}
+	if (KeepMask[DispatchThreadId] < 0.5)
+	{
+		return;
+	}
+	float3 Residual = ResidualTexture[DispatchThreadId].rgb;
+	float Error = length(Residual) * 0.25;
+	uint ErrorBits = asuint(Error);
+	InterlockedMax(StatsBuffer[0], ErrorBits);
+	InterlockedAdd(StatsBuffer[1], 1u);
+}

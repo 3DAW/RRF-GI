@@ -3,6 +3,7 @@
 #include "RRFGIModule.h"
 #include "RRFGIViewExtension.h"
 #include "RRFGIVolume.h"
+#include "RRFGIEditorHud.h"
 #include "RRFGISRRBSettings.h"
 #include "RRFGISRRBBuilder.h"
 #include "Misc/CoreDelegates.h"
@@ -12,6 +13,7 @@
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProperties.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UObjectGlobals.h"
 #include "Scalability.h"
 #include "Shader.h"
 #include "ShaderCore.h"
@@ -48,7 +50,7 @@ static FAutoConsoleCommand GCaptureRRFGIVolumes(
 
 static FAutoConsoleCommand GRecompileRRFGIShaders(
 	TEXT("r.RRFGI.RecompileShaders"),
-	TEXT("Recompile RRF-GI global shaders and reset GI history. Also runs on Lowest switch and map load."),
+	TEXT("Recompile RRF-GI global shaders and reset GI history. Also queues a background recompile when switching to Lowest."),
 	FConsoleCommandDelegate::CreateLambda([]()
 	{
 		if (FModuleManager::Get().IsModuleLoaded(TEXT("RRFGI")))
@@ -92,7 +94,6 @@ void FRRFGIModule::StartupModule()
 void FRRFGIModule::ShutdownModule()
 {
 	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
-	FWorldDelegates::OnPostWorldInitialization.RemoveAll(this);
 	if (ScalabilityChangedHandle.IsValid())
 	{
 		Scalability::OnScalabilitySettingsChanged.Remove(ScalabilityChangedHandle);
@@ -104,6 +105,7 @@ void FRRFGIModule::ShutdownModule()
 		RecompileTickerHandle.Reset();
 	}
 	bRecompileQueued = false;
+	RRFGIEditorHud::Shutdown();
 	ViewExtension.Reset();
 }
 
@@ -113,6 +115,7 @@ void FRRFGIModule::RegisterViewExtension()
 	{
 		ViewExtension = FSceneViewExtensions::NewExtension<FRRFGIViewExtension>();
 	}
+	RRFGIEditorHud::Startup();
 
 	if (!ScalabilityChangedHandle.IsValid())
 	{
@@ -121,44 +124,9 @@ void FRRFGIModule::RegisterViewExtension()
 			this, &FRRFGIModule::OnScalabilitySettingsChanged);
 	}
 
-	if (!WorldInitHandle.IsValid())
-	{
-		WorldInitHandle = FWorldDelegates::OnPostWorldInitialization.AddRaw(
-			this, &FRRFGIModule::OnPostWorldInitialization);
-	}
-
-#if WITH_EDITOR
-	// Plugin .usf edits do not invalidate DDC automatically — flush once at editor start
-	// so composite/evaluate pick up Lowest-path changes instead of stale cached bytecode.
-	static bool bStartupShaderFlushDone = false;
-	if (!bStartupShaderFlushDone && !FPlatformProperties::RequiresCookedData())
-	{
-		bStartupShaderFlushDone = true;
-		UE_LOG(LogTemp, Display, TEXT("RRF-GI: editor startup — flushing GI shaders."));
-		QueueRecompileForLowest();
-	}
-#endif
-}
-
-void FRRFGIModule::OnPostWorldInitialization(UWorld* World, const UWorld::InitializationValues /*IVS*/)
-{
-	if (!World)
-	{
-		return;
-	}
-	if (World->WorldType != EWorldType::Editor
-		&& World->WorldType != EWorldType::PIE
-		&& World->WorldType != EWorldType::Game)
-	{
-		return;
-	}
-
-	bLastQualityWasLowest = IsLowestQuality(Scalability::GetQualityLevels());
-	if (bLastQualityWasLowest)
-	{
-		UE_LOG(LogTemp, Display, TEXT("RRF-GI: map load on Lowest — recompiling GI shaders."));
-		QueueRecompileForLowest();
-	}
+	// Do not FlushShaderFileCache / recompile every FRRFGI shader on editor start.
+	// That made the project "Not Responding" on map open. First-use compile is enough.
+	// Force with: r.RRFGI.RecompileShaders
 }
 
 void FRRFGIModule::OnScalabilitySettingsChanged(const Scalability::FQualityLevels& QualityLevels)
@@ -191,13 +159,18 @@ void FRRFGIModule::QueueRecompileForLowest()
 
 bool FRRFGIModule::TickQueuedRecompile(float /*DeltaTime*/)
 {
+	if (IsAsyncLoading()
+		|| (GShaderCompilingManager && GShaderCompilingManager->IsCompiling()))
+	{
+		return true;
+	}
 	bRecompileQueued = false;
 	RecompileTickerHandle.Reset();
-	RecompileShadersForLowest();
+	RecompileShadersForLowest(false);
 	return false;
 }
 
-void FRRFGIModule::RecompileShadersForLowest()
+void FRRFGIModule::RecompileShadersForLowest(bool bWait)
 {
 #if WITH_EDITOR
 	if (!FPlatformProperties::RequiresCookedData())
@@ -219,17 +192,24 @@ void FRRFGIModule::RecompileShadersForLowest()
 		if (Types.Num() > 0)
 		{
 			FlushShaderFileCache();
-			FlushRenderingCommands();
+			if (bWait)
+			{
+				FlushRenderingCommands();
+			}
 
 			const TArray<const FShaderPipelineType*> Pipelines;
 			UMaterialInterface::IterateOverActiveFeatureLevels([&](ERHIFeatureLevel::Type InFeatureLevel)
 			{
 				const EShaderPlatform ShaderPlatform = GShaderPlatformForFeatureLevel[InFeatureLevel];
 				BeginRecompileGlobalShaders(Types, Pipelines, ShaderPlatform);
-				FinishRecompileGlobalShaders();
+				if (bWait)
+				{
+					FinishRecompileGlobalShaders();
+				}
 			});
 
-			UE_LOG(LogTemp, Display, TEXT("RRF-GI: recompiled %d global shader(s)."), Types.Num());
+			UE_LOG(LogTemp, Display, TEXT("RRF-GI: %s %d global shader(s)."),
+				bWait ? TEXT("recompiled") : TEXT("queued recompile of"), Types.Num());
 		}
 		else
 		{

@@ -1,6 +1,6 @@
 # RRF-GI
 
-**Version 1.05** for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
+**Version 1.06** for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
 
 Radiance Response Field global illumination.
 
@@ -66,6 +66,15 @@ If Lumen is also disabled in the project (`r.Lumen.DiffuseIndirect.Allow=0`), in
 ## License
 
 Copyright 2026 3DAW. All Rights Reserved. Distributed on Fab under the Fab / Unreal Engine Marketplace EULA.
+
+## Version 1.06
+
+- Multiple parent volumes and detail volumes combine (finer bake replaces coarser inside its box). **Volume Mix** on the parent: Combine (default) or Average.
+- **Bake Source → Lumen Snapshot** freezes Lumen-lit SceneColor into the volume.
+- Detail volumes bake denser than the parent and overlay full GI, not occupancy-only blotches.
+- Editor viewport HUD: Lumen online/offline and which volume the camera is inside.
+- Voxel Grid slider goes to 4096; capture still stores at most 256³. **Baked Grid** shows what was actually captured.
+- Duplicate volumes get a new bake id so they do not share or wipe the original store.
 
 ## Version 1.05
 

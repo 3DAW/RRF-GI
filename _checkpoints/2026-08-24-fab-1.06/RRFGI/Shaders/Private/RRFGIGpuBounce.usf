@@ -1,0 +1,214 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> Occupancy;
+Texture3D DirectIrradiance;
+Texture3D AccIrradiance;
+SamplerState PointClampSampler;
+RWTexture3D<float4> OutIrradiance;
+float3 VolumeWorldMin;
+float3 VolumeWorldSize;
+float3 SkyColor;
+float3 BounceAlbedo;
+int3 VolumeDim;
+int3 OccupancyDim;
+uint SampleCount;
+float BounceRayLength;
+float ShellCm;
+float BounceScale;
+
+int OccupancyIndex(int3 C)
+{
+	C = clamp(C, int3(0, 0, 0), OccupancyDim - 1);
+	return C.x + C.y * OccupancyDim.x + C.z * OccupancyDim.x * OccupancyDim.y;
+}
+
+uint Occupied(int3 C)
+{
+	if (any(C < 0) || any(C >= OccupancyDim))
+	{
+		return 0;
+	}
+	return Occupancy[OccupancyIndex(C)];
+}
+
+float3 FibonacciSphere(int Index, int Count)
+{
+	const float Phi = 3.14159265 * (3.0 - sqrt(5.0));
+	float Y = 1.0 - ((float(Index) + 0.5) / float(max(Count, 1))) * 2.0;
+	float Radius = sqrt(max(0.0, 1.0 - Y * Y));
+	float Theta = Phi * float(Index);
+	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
+}
+
+float3 EstimateNormal(int3 OccCell)
+{
+	float3 N;
+	N.x = float(Occupied(OccCell + int3(-1, 0, 0))) - float(Occupied(OccCell + int3(1, 0, 0)));
+	N.y = float(Occupied(OccCell + int3(0, -1, 0))) - float(Occupied(OccCell + int3(0, 1, 0)));
+	N.z = float(Occupied(OccCell + int3(0, 0, -1))) - float(Occupied(OccCell + int3(0, 0, 1)));
+	float Len = length(N);
+	return Len > 1e-4 ? N / Len : float3(0, 0, 1);
+}
+
+bool DDAHit(float3 Origin, float3 Dir, float MaxDist, out float HitDist)
+{
+	float3 Size = max(VolumeWorldSize, 1.0);
+	float3 InvVoxel = float3(OccupancyDim) / Size;
+	float3 Pos = (Origin - VolumeWorldMin) * InvVoxel;
+	int3 Cell = int3(floor(Pos));
+	int3 Step = int3(sign(Dir));
+	float3 TDelta = abs(1.0 / max(abs(Dir * InvVoxel), 1e-5));
+	float3 TMax;
+	TMax.x = Step.x >= 0 ? (float(Cell.x + 1) - Pos.x) : (Pos.x - float(Cell.x));
+	TMax.y = Step.y >= 0 ? (float(Cell.y + 1) - Pos.y) : (Pos.y - float(Cell.y));
+	TMax.z = Step.z >= 0 ? (float(Cell.z + 1) - Pos.z) : (Pos.z - float(Cell.z));
+	TMax *= TDelta;
+
+	float Dist = 0.0;
+	float VoxelCm = min(Size.x / float(OccupancyDim.x), min(Size.y / float(OccupancyDim.y), Size.z / float(OccupancyDim.z)));
+	int MaxSteps = min(256, int(MaxDist / max(VoxelCm, 1.0)) + 8);
+
+	[loop]
+	for (int I = 0; I < MaxSteps; I++)
+	{
+		if (any(Cell < 0) || any(Cell >= OccupancyDim))
+		{
+			HitDist = Dist;
+			return false;
+		}
+		if (I > 0 && Occupied(Cell) > 0)
+		{
+			HitDist = Dist;
+			return true;
+		}
+		if (TMax.x < TMax.y)
+		{
+			if (TMax.x < TMax.z)
+			{
+				Dist = TMax.x;
+				TMax.x += TDelta.x;
+				Cell.x += Step.x;
+			}
+			else
+			{
+				Dist = TMax.z;
+				TMax.z += TDelta.z;
+				Cell.z += Step.z;
+			}
+		}
+		else
+		{
+			if (TMax.y < TMax.z)
+			{
+				Dist = TMax.y;
+				TMax.y += TDelta.y;
+				Cell.y += Step.y;
+			}
+			else
+			{
+				Dist = TMax.z;
+				TMax.z += TDelta.z;
+				Cell.z += Step.z;
+			}
+		}
+		if (Dist > MaxDist)
+		{
+			HitDist = MaxDist;
+			return false;
+		}
+	}
+	HitDist = Dist;
+	return false;
+}
+
+float3 GatherEnergy(float3 UVW)
+{
+	float3 Dim = max(float3(VolumeDim), 1.0);
+	int3 Center = int3(clamp(round(saturate(UVW) * (Dim - 1.0)), 0, Dim - 1));
+	float3 Acc = 0;
+	float W = 0;
+	[unroll]
+	for (int z = -1; z <= 1; z++)
+	{
+		[unroll]
+		for (int y = -1; y <= 1; y++)
+		{
+			[unroll]
+			for (int x = -1; x <= 1; x++)
+			{
+				int3 C = clamp(Center + int3(x, y, z), int3(0, 0, 0), int3(Dim) - 1);
+				float3 Texel = (float3(C) + 0.5) / Dim;
+				float4 Sun = DirectIrradiance.SampleLevel(PointClampSampler, Texel, 0);
+				float4 Prev = AccIrradiance.SampleLevel(PointClampSampler, Texel, 0);
+				float3 Energy = Sun.rgb + Prev.rgb;
+				float Valid = max(Sun.a, Prev.a);
+				if (Valid < 0.12 && dot(Energy, Energy) < 1e-6)
+				{
+					continue;
+				}
+				float DistW = (x == 0 && y == 0 && z == 0) ? 1.0 : 0.55;
+				Acc += Energy * DistW;
+				W += DistW;
+			}
+		}
+	}
+	return W > 1e-4 ? Acc / W : 0;
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	int3 Voxel = int3(DispatchThreadId);
+	float3 Local = (float3(Voxel) + 0.5) / float3(VolumeDim);
+	float4 Direct = DirectIrradiance.SampleLevel(PointClampSampler, Local, 0);
+	float4 PrevAcc = AccIrradiance.SampleLevel(PointClampSampler, Local, 0);
+	if (Direct.a < 0.35 && PrevAcc.a < 0.35)
+	{
+		OutIrradiance[Voxel] = PrevAcc;
+		return;
+	}
+
+	float3 WorldPos = VolumeWorldMin + Local * VolumeWorldSize;
+	int3 OccCell = int3(Local * float3(OccupancyDim));
+	float3 Normal = EstimateNormal(OccCell);
+	float3 Tangent = abs(Normal.y) < 0.999 ? normalize(cross(Normal, float3(0, 1, 0))) : normalize(cross(Normal, float3(1, 0, 0)));
+	float3 Bitangent = cross(Normal, Tangent);
+
+	int Count = clamp(int(SampleCount), 8, 24);
+	float3 Bounce = 0;
+	float MaxDist = max(BounceRayLength, ShellCm * 4.0);
+
+	[loop]
+	for (int K = 0; K < Count; K++)
+	{
+		float3 Fib = FibonacciSphere(K, Count);
+		float3 Dir = normalize(Tangent * Fib.x + Bitangent * Fib.z + Normal * abs(Fib.y));
+		float Cosine = max(dot(Dir, Normal), 0.08);
+		float HitDist;
+		bool Hit = DDAHit(WorldPos + Normal * 4.0, Dir, MaxDist, HitDist);
+		if (Hit)
+		{
+			float3 HitPos = WorldPos + Normal * 4.0 + Dir * max(HitDist - 3.0, 0.0);
+			float3 UVW = (HitPos - VolumeWorldMin) / max(VolumeWorldSize, 1.0);
+			float3 HitEnergy = GatherEnergy(UVW);
+			float Falloff = saturate(1.0 - HitDist / MaxDist);
+			Bounce += HitEnergy * BounceAlbedo * Cosine * lerp(0.75, 1.0, Falloff);
+		}
+		else if (Dir.z > 0.12)
+		{
+			Bounce += SkyColor * Cosine * saturate(Dir.z * 1.6);
+		}
+	}
+
+	Bounce *= (2.2 * max(BounceScale, 0.0)) / float(Count);
+	float3 Sum = PrevAcc.rgb + Bounce;
+	Sum = clamp(Sum, 0.0, 16.0);
+	OutIrradiance[Voxel] = float4(Sum, max(Direct.a, PrevAcc.a));
+}

@@ -8,6 +8,7 @@
 #include "RRFGIVolumeComponent.h"
 #include "RRFGIRegionVolume.h"
 #include "RRFGISceneLights.h"
+#include "RRFGILumenSnapshot.h"
 
 #include "SceneView.h"
 #include "SceneRendering.h"
@@ -35,6 +36,8 @@
 #include "TextureResource.h"
 #include "Misc/ScopeLock.h"
 #include "HAL/CriticalSection.h"
+
+static_assert(RRFGI_MAX_DETAIL_VOLUMES == 8, "RRFGIEvaluate.usf and RRFGIShaders.h detail slots must stay at 8.");
 
 namespace RRFGI
 {
@@ -144,24 +147,65 @@ void FRRFGIViewExtension::BeginPostBakeWarmup(int32 FrameCount)
 
 void FRRFGIViewExtension::ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSceneView* InView) const
 {
+	if (RRFGILumenSnapshot::IsCapturing())
+	{
+		return;
+	}
 	const UWorld* World = InViewFamily.Scene ? InViewFamily.Scene->GetWorld() : nullptr;
+	if (!World || !World->bIsWorldInitialized)
+	{
+		return;
+	}
 	const URRFGISubsystem* Subsystem = URRFGISubsystem::Get(World);
 	if (!Subsystem || !Subsystem->HasEnabledVolume())
 	{
 		return;
 	}
+
+	bool bForceLumenOff = false;
+	bool bForceLumenOn = false;
+	bool bSnapshotVolume = false;
+	for (const TWeakObjectPtr<ARRFGIVolume>& WeakVolume : Subsystem->GetVolumes())
+	{
+		const ARRFGIVolume* Volume = WeakVolume.Get();
+		if (!Volume || !Volume->bEnabled)
+		{
+			continue;
+		}
+		if (Volume->bLumen)
+		{
+			bForceLumenOn = true;
+		}
+		else
+		{
+			bForceLumenOff = true;
+		}
+		if (Volume->ResponseField && Volume->ResponseField->IsLumenSnapshot())
+		{
+			bSnapshotVolume = true;
+		}
+	}
+	if (bForceLumenOff)
+	{
+		bForceLumenOn = false;
+	}
+
+	if (bForceLumenOn)
+	{
+		return;
+	}
+
 	const URRFGISettings* Settings = GetDefault<URRFGISettings>();
 	const bool bReplace =
-		(Settings ? Settings->bReplaceLumen : true) &&
-		RRFGI::CVarReplaceLumen.GetValueOnGameThread() != 0;
+		bForceLumenOff ||
+		((Settings ? Settings->bReplaceLumen : true) &&
+		RRFGI::CVarReplaceLumen.GetValueOnGameThread() != 0);
 
 	if (!bReplace)
 	{
 		return;
 	}
 
-	// Replace Lumen GI only. Do NOT kill sky/deferred lights — on Lowest that left
-	// SceneColor as flat albedo + a GI wash (no shading, no light presence).
 	InViewFamily.EngineShowFlags.SetLumenGlobalIllumination(false);
 	InViewFamily.EngineShowFlags.SetLumenReflections(false);
 
@@ -174,9 +218,7 @@ void FRRFGIViewExtension::ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSc
 	const bool bOverrideSky =
 		(Settings ? Settings->bOverrideSkyLight : true) &&
 		RRFGI::CVarOverrideSkyLight.GetValueOnGameThread() != 0;
-	// On High, optional sky strip avoids double-counting with a strong bake.
-	// On Lowest, engine shadow maps are off — keep SkyLighting so windows/rooms still shade.
-	if (bOverrideSky && !bEngineShadowsOff)
+	if (bOverrideSky && !bEngineShadowsOff && !bSnapshotVolume)
 	{
 		InViewFamily.EngineShowFlags.SetSkyLighting(false);
 		InViewFamily.EngineShowFlags.SetReflectionEnvironment(false);
@@ -184,8 +226,10 @@ void FRRFGIViewExtension::ApplyLumenOverride(FSceneViewFamily& InViewFamily, FSc
 
 	if (InView)
 	{
-		InView->FinalPostProcessSettings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Plugin;
-		InView->FinalPostProcessSettings.ReflectionMethod = EReflectionMethod::ScreenSpace;
+		InView->FinalPostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+		InView->FinalPostProcessSettings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+		InView->FinalPostProcessSettings.bOverride_ReflectionMethod = true;
+		InView->FinalPostProcessSettings.ReflectionMethod = EReflectionMethod::None;
 	}
 }
 
@@ -262,6 +306,46 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	bContactCorrection = Settings ? Settings->bContactCorrection : true;
 	bTemporalReconstruction = Settings ? Settings->bTemporalReconstruction : true;
 	bApplyBakedShadows = false;
+	bLumenSnapshot = false;
+	bSkipPluginGi = false;
+	if (InView.Family && InView.Family->Scene)
+	{
+		if (const UWorld* World = InView.Family->Scene->GetWorld())
+		{
+			bool bAnyLumenOn = false;
+			bool bAnyLumenOff = false;
+			bool bAnyFreeze = false;
+			bool bAnySnapshot = false;
+			if (const URRFGISubsystem* Subsystem = URRFGISubsystem::Get(World))
+			{
+				for (const TWeakObjectPtr<ARRFGIVolume>& WeakVolume : Subsystem->GetVolumes())
+				{
+					const ARRFGIVolume* Volume = WeakVolume.Get();
+					if (!Volume || !Volume->bEnabled)
+					{
+						continue;
+					}
+					if (Volume->ResponseField && Volume->ResponseField->IsLumenSnapshot())
+					{
+						bAnySnapshot = true;
+					}
+					if (Volume->bLumen)
+					{
+						bAnyLumenOn = true;
+						if (Volume->bFreezeInsideVolume)
+						{
+							bAnyFreeze = true;
+						}
+					}
+					else
+					{
+						bAnyLumenOff = true;
+					}
+				}
+			}
+			bSkipPluginGi = bAnyLumenOn && !bAnyLumenOff && !bAnyFreeze && !bAnySnapshot;
+		}
+	}
 	{
 		static const IConsoleVariable* SgShadowQuality = IConsoleManager::Get().FindConsoleVariable(TEXT("sg.ShadowQuality"));
 		static const IConsoleVariable* RShadowQuality = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ShadowQuality"));
@@ -310,6 +394,7 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 	BlockCount = 0;
 	RegionFadeCm = RRFGI_REGION_FADE_CM;
 	VolumeIntensity = 1.0f;
+	VolumeMixMode = 0;
 	for (int32 i = 0; i < RRFGI_MAX_DETAIL_VOLUMES; ++i)
 	{
 		DetailIrradiance[i].SafeRelease();
@@ -348,9 +433,9 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 		ARRFGIVolume* SelectedParent = nullptr;
 		FBox SelectedParentBox(ForceInit);
 		const FVector ViewOrigin = InView.ViewMatrices.GetViewOrigin();
-		float BestNearSize = -1.0f;
+		float BestContainingSize = TNumericLimits<float>::Max();
 		float BestNearDist = TNumericLimits<float>::Max();
-		ARRFGIVolume* LargestNear = nullptr;
+		ARRFGIVolume* ContainingVolume = nullptr;
 		ARRFGIVolume* NearestAny = nullptr;
 		for (const TWeakObjectPtr<ARRFGIVolume>& WeakVolume : Subsystem->GetVolumes())
 		{
@@ -368,7 +453,15 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				AmbientVolume = Volume;
 			}
 
-			if (!Volume->ResponseField || !Volume->ResponseField->HasGpuData())
+			if (!Volume->ResponseField)
+			{
+				continue;
+			}
+			if (!Volume->ResponseField->HasGpuData() && Volume->ResponseField->HasSavedBake())
+			{
+				Volume->ResponseField->RestoreGpuFromSaved();
+			}
+			if (!Volume->ResponseField->HasGpuData())
 			{
 				continue;
 			}
@@ -388,17 +481,13 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				NearestAny = Volume;
 			}
 
-			// Largest volume near the camera is stable — camera walking between
-			// two overlapping parents must not swap the primary slot (that discarded
-			// temporal history and flickered).
-			const bool bNearCamera = EvalBox.IsInsideOrOn(ViewOrigin) || Dist < 8000.0f;
-			if (bNearCamera)
+			if (EvalBox.IsInsideOrOn(ViewOrigin))
 			{
 				const float Size = FMath::Max(static_cast<float>(EvalBox.GetVolume()), 1.0f);
-				if (Size > BestNearSize || (FMath::IsNearlyEqual(Size, BestNearSize) && LargestNear && Volume < LargestNear))
+				if (Size < BestContainingSize)
 				{
-					BestNearSize = Size;
-					LargestNear = Volume;
+					BestContainingSize = Size;
+					ContainingVolume = Volume;
 				}
 			}
 		}
@@ -443,7 +532,8 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				{
 					bScreenSpaceShadows = false;
 				}
-				if (bRecaptureShadowsWhenLightsMove && Volume->ResponseField && Volume->ResponseField->HasGpuData())
+				if (bRecaptureShadowsWhenLightsMove && Volume->ResponseField && Volume->ResponseField->HasGpuData()
+					&& !Volume->ResponseField->IsLumenSnapshot())
 				{
 					if (SceneLightHash != PendingCachedLightHash)
 					{
@@ -473,13 +563,19 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				RealtimeLightRefreshId = HashCombine(RealtimeLightRefreshId, SceneLightHash);
 			}
 			VolumeIntensity = FMath::Max(Volume->IntensityScale, 0.0f);
+			bLumenSnapshot = Volume->ResponseField && Volume->ResponseField->IsLumenSnapshot();
+			VolumeMixMode = static_cast<uint32>(Volume->VolumeMix);
+			if (bLumenSnapshot)
+			{
+				bRealtimeLightsEnabled = false;
+			}
 			RegionFadeCm = FMath::Clamp(Volume->BlendFadeCm, 40.0f, 400.0f);
 			AmbientVolume = Volume;
 		};
 
-		if (LargestNear)
+		if (ContainingVolume)
 		{
-			BindParent(LargestNear);
+			BindParent(ContainingVolume);
 		}
 		else if (NearestAny)
 		{
@@ -509,6 +605,11 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 					static_cast<float>(FMath::Max(Dims.Y, 1)),
 					static_cast<float>(FMath::Max(Dims.Z, 1)),
 					FMath::Max(Cand.Intensity, 0.0f));
+				if (Field->IsLumenSnapshot())
+				{
+					bLumenSnapshot = 1;
+					bRealtimeLightsEnabled = false;
+				}
 				RealtimeLightRefreshId = HashCombine(RealtimeLightRefreshId, GetTypeHash(Box.Min));
 			};
 			auto FadeForOverlay = [](const FBox& Box, float UserFade)
@@ -524,8 +625,21 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				return FMath::Clamp(FMath::Min(UserFade, Rim), 12.0f, 40.0f);
 			};
 
-			TArray<FOverrideCand, TInlineAllocator<8>> Peers;
-			TArray<FOverrideCand, TInlineAllocator<8>> Details;
+			auto ScoreBox = [&](const FBox& Box) -> float
+			{
+				if (!Box.IsValid)
+				{
+					return TNumericLimits<float>::Max();
+				}
+				if (Box.IsInsideOrOn(ViewOrigin))
+				{
+					return -FMath::Max(static_cast<float>(Box.GetVolume()), 1.0f);
+				}
+				return static_cast<float>(FVector::Dist(Box.GetClosestPointTo(ViewOrigin), ViewOrigin));
+			};
+
+			TArray<FOverrideCand, TInlineAllocator<16>> Peers;
+			TArray<FOverrideCand, TInlineAllocator<16>> Details;
 			for (const TWeakObjectPtr<ARRFGIDetailVolume>& Weak : Subsystem->GetDetailVolumes())
 			{
 				ARRFGIDetailVolume* Detail = Weak.Get();
@@ -542,14 +656,13 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 					continue;
 				}
 				const FBox Box = Detail->GetRegionBounds();
-				if (!Box.IsValid || (SelectedParentBox.IsValid && !Box.Intersect(SelectedParentBox)))
+				if (!Box.IsValid)
 				{
 					continue;
 				}
-				const float Size = FMath::Max(static_cast<float>(Box.GetVolume()), 1.0f);
 				FOverrideCand Cand;
 				Cand.Field = Detail->ResponseField;
-				Cand.Score = Size;
+				Cand.Score = ScoreBox(Box);
 				Cand.FadeCm = FadeForOverlay(Box, Detail->BlendFadeCm);
 				Cand.Intensity = FMath::Max(Detail->IntensityScale, 0.0f);
 				Cand.Kind = 1.0f;
@@ -558,7 +671,15 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 			for (const TWeakObjectPtr<ARRFGIVolume>& WeakVolume : Subsystem->GetVolumes())
 			{
 				ARRFGIVolume* Volume = WeakVolume.Get();
-				if (!Volume || Volume == SelectedParent || !Volume->bEnabled || !Volume->ResponseField || !Volume->ResponseField->HasGpuData())
+				if (!Volume || Volume == SelectedParent || !Volume->bEnabled || !Volume->ResponseField)
+				{
+					continue;
+				}
+				if (!Volume->ResponseField->HasGpuData() && Volume->ResponseField->HasSavedBake())
+				{
+					Volume->ResponseField->RestoreGpuFromSaved();
+				}
+				if (!Volume->ResponseField->HasGpuData())
 				{
 					continue;
 				}
@@ -567,32 +688,22 @@ void FRRFGIViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneView& 
 				{
 					continue;
 				}
-				const float Dist = static_cast<float>(FVector::Dist(Box.GetClosestPointTo(ViewOrigin), ViewOrigin));
-				const bool bNearCamera = Box.IsInsideOrOn(ViewOrigin) || Dist < 8000.0f;
-				const FBox PaddedPeer = Box.ExpandBy(Volume->BlendFadeCm);
-				const FBox PaddedParent = SelectedParentBox.ExpandBy(SelectedParent->BlendFadeCm);
-				if (!PaddedPeer.Intersect(PaddedParent) && !bNearCamera)
-				{
-					continue;
-				}
 				FOverrideCand Cand;
 				Cand.Field = Volume->ResponseField;
-				Cand.Score = FMath::Max(static_cast<float>(Box.GetVolume()), 1.0f);
-				Cand.FadeCm = FMath::Clamp(Volume->BlendFadeCm, 40.0f, 400.0f);
+				Cand.Score = ScoreBox(Box);
+				Cand.FadeCm = FadeForOverlay(Box, Volume->BlendFadeCm);
 				Cand.Intensity = FMath::Max(Volume->IntensityScale, 0.0f);
 				Cand.Kind = 0.0f;
 				Peers.Add(Cand);
 			}
-			Peers.Sort([](const FOverrideCand& A, const FOverrideCand& B)
+			auto ByNearer = [](const FOverrideCand& A, const FOverrideCand& B)
 			{
-				return A.Score > B.Score;
-			});
-			Details.Sort([](const FOverrideCand& A, const FOverrideCand& B)
-			{
-				return A.Score > B.Score;
-			});
+				return A.Score < B.Score;
+			};
+			Peers.Sort(ByNearer);
+			Details.Sort(ByNearer);
 
-			TArray<FOverrideCand, TInlineAllocator<8>> Bound;
+			TArray<FOverrideCand, TInlineAllocator<16>> Bound;
 			for (const FOverrideCand& Detail : Details)
 			{
 				if (Bound.Num() >= RRFGI_MAX_DETAIL_VOLUMES)
@@ -733,6 +844,7 @@ FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() con
 	P.BlockCount = BlockCount;
 	P.RegionFadeCm = RegionFadeCm;
 	P.VolumeIntensity = VolumeIntensity;
+	P.VolumeMixMode = VolumeMixMode;
 	for (int32 i = 0; i < RRFGI_MAX_DETAIL_VOLUMES; ++i)
 	{
 		P.DetailIrradiance[i] = DetailIrradiance[i];
@@ -792,6 +904,7 @@ FRRFGIViewExtension::FRRFGIPassState FRRFGIViewExtension::CapturePassState() con
 	P.BakedShadowStrength = BakedShadowStrength;
 	P.BakedShadowBlur = BakedShadowBlur;
 	P.bApplyBakedShadows = bApplyBakedShadows;
+	P.bLumenSnapshot = bLumenSnapshot;
 	P.Bounce1 = Bounce1;
 	P.Bounce2 = Bounce2;
 	P.Bounce3 = Bounce3;
@@ -956,7 +1069,7 @@ void FRRFGIViewExtension::SubscribeToPostProcessingPass(
 	FPostProcessingPassDelegateArray& InOutPassCallbacks,
 	bool bIsPassEnabled)
 {
-	if (Pass == EPostProcessingPass::BeforeDOF && bIsPassEnabled)
+	if (Pass == EPostProcessingPass::BeforeDOF && bIsPassEnabled && !bSkipPluginGi)
 	{
 		InOutPassCallbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FRRFGIViewExtension::AddGIToPostProcessChain));
 	}
@@ -1142,19 +1255,28 @@ void FRRFGIViewExtension::AddRRFGIPasses(
 				OutVis = VolumeVisibilityRDG;
 			}
 		};
-		FRDGTextureRef DetIrr0, DetVis0, DetIrr1, DetVis1, DetIrr2, DetVis2, DetIrr3, DetVis3;
-		BindDetail(0, DetIrr0, DetVis0);
-		BindDetail(1, DetIrr1, DetVis1);
-		BindDetail(2, DetIrr2, DetVis2);
-		BindDetail(3, DetIrr3, DetVis3);
-		Parameters->DetailIrradiance0 = DetIrr0;
-		Parameters->DetailVisibility0 = DetVis0;
-		Parameters->DetailIrradiance1 = DetIrr1;
-		Parameters->DetailVisibility1 = DetVis1;
-		Parameters->DetailIrradiance2 = DetIrr2;
-		Parameters->DetailVisibility2 = DetVis2;
-		Parameters->DetailIrradiance3 = DetIrr3;
-		Parameters->DetailVisibility3 = DetVis3;
+		FRDGTextureRef DetIrr[8];
+		FRDGTextureRef DetVis[8];
+		for (int32 Slot = 0; Slot < 8; ++Slot)
+		{
+			BindDetail(Slot, DetIrr[Slot], DetVis[Slot]);
+		}
+		Parameters->DetailIrradiance0 = DetIrr[0];
+		Parameters->DetailVisibility0 = DetVis[0];
+		Parameters->DetailIrradiance1 = DetIrr[1];
+		Parameters->DetailVisibility1 = DetVis[1];
+		Parameters->DetailIrradiance2 = DetIrr[2];
+		Parameters->DetailVisibility2 = DetVis[2];
+		Parameters->DetailIrradiance3 = DetIrr[3];
+		Parameters->DetailVisibility3 = DetVis[3];
+		Parameters->DetailIrradiance4 = DetIrr[4];
+		Parameters->DetailVisibility4 = DetVis[4];
+		Parameters->DetailIrradiance5 = DetIrr[5];
+		Parameters->DetailVisibility5 = DetVis[5];
+		Parameters->DetailIrradiance6 = DetIrr[6];
+		Parameters->DetailVisibility6 = DetVis[6];
+		Parameters->DetailIrradiance7 = DetIrr[7];
+		Parameters->DetailVisibility7 = DetVis[7];
 		Parameters->PointClampSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Parameters->OutIndirect = GraphBuilder.CreateUAV(Indirect);
@@ -1230,6 +1352,8 @@ void FRRFGIViewExtension::AddRRFGIPasses(
 		Parameters->BlockCount = P.BlockCount;
 		Parameters->RegionFadeCm = P.RegionFadeCm;
 		Parameters->VolumeIntensity = P.VolumeIntensity;
+		Parameters->bLumenSnapshot = P.bLumenSnapshot ? 1u : 0u;
+		Parameters->VolumeMixMode = P.VolumeMixMode;
 
 		TShaderMapRef<FRRFGIEvaluateCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -1294,6 +1418,7 @@ void FRRFGIViewExtension::AddRRFGIPasses(
 		Parameters->ContactFalloff = P.ContactFalloff;
 		Parameters->AOContrast = P.AOContrast;
 		Parameters->ContactSoftness = P.ContactSoftness;
+		Parameters->bLumenSnapshot = P.bLumenSnapshot ? 1u : 0u;
 
 		TShaderMapRef<FRRFGIContactCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -1442,6 +1567,7 @@ void FRRFGIViewExtension::AddRRFGIPasses(
 		Parameters->TextureSize = Extent;
 		Parameters->VoxelCm = FMath::Max(VoxelCm, 4.0f);
 		Parameters->FilterStrength = P.FilterStrength;
+		Parameters->bLumenSnapshot = P.bLumenSnapshot ? 1u : 0u;
 		TShaderMapRef<FRRFGICleanupCS> ComputeShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
@@ -1554,6 +1680,7 @@ void FRRFGIViewExtension::AddRRFGIPasses(
 		Parameters->ScreenShadowTexture = ScreenShadow;
 		Parameters->ScreenShadowStrength = P.ScreenShadowStrength;
 		Parameters->bApplyScreenShadows = P.bScreenSpaceShadows ? 1u : 0u;
+		Parameters->bLumenSnapshot = P.bLumenSnapshot ? 1u : 0u;
 		Parameters->RenderTargets[0] = FRenderTargetBinding(SceneColor, ERenderTargetLoadAction::ELoad);
 
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());

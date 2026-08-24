@@ -1,4 +1,5 @@
 // Copyright 2026 3DAW. All Rights Reserved.
+// Shader cache bump: 2026-08-24-volume-combine
 
 #include "/Engine/Public/Platform.ush"
 
@@ -15,6 +16,14 @@ Texture3D DetailIrradiance2;
 Texture3D DetailVisibility2;
 Texture3D DetailIrradiance3;
 Texture3D DetailVisibility3;
+Texture3D DetailIrradiance4;
+Texture3D DetailVisibility4;
+Texture3D DetailIrradiance5;
+Texture3D DetailVisibility5;
+Texture3D DetailIrradiance6;
+Texture3D DetailVisibility6;
+Texture3D DetailIrradiance7;
+Texture3D DetailVisibility7;
 SamplerState PointClampSampler;
 SamplerState LinearClampSampler;
 RWTexture2D<float4> OutIndirect;
@@ -49,15 +58,17 @@ float AmbientContrast;
 float AmbientSaturation;
 float AmbientRotation;
 float AmbientShadowFill;
-float4 DetailWorldMin[4];
-float4 DetailWorldSize[4];
-float4 DetailDimensions[4];
+float4 DetailWorldMin[8];
+float4 DetailWorldSize[8];
+float4 DetailDimensions[8];
 uint DetailCount;
 float4 BlockMin[8];
 float4 BlockMax[8];
 uint BlockCount;
 float RegionFadeCm;
 float VolumeIntensity;
+uint bLumenSnapshot;
+uint VolumeMixMode;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 {
@@ -76,7 +87,7 @@ float3 BasisDirection(int Index)
 	return float3(cos(Theta) * Radius, Y, sin(Theta) * Radius);
 }
 
-void AccumulateVoxel(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 VolSize, float3 Dim, int3 C, float3 WorldPos, float3 Normal, float InsideEps, float W, inout float4 Acc, inout float WSum)
+void AccumulateVoxel(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 VolSize, float3 Dim, int3 C, float3 WorldPos, float3 Normal, float InsideEps, float W, float CenterLum, float EdgeSigma, inout float4 Acc, inout float WSum)
 {
 	if (W < 1e-5)
 	{
@@ -102,6 +113,11 @@ void AccumulateVoxel(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 VolSize
 		LightVis = saturate(VisS.r);
 	}
 	float Shade = min(saturate(VisS.a), LightVis);
+	float Lum = dot(max(IrrS.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+	if (EdgeSigma > 0.0)
+	{
+		W *= exp(-abs(Lum - CenterLum) / EdgeSigma);
+	}
 	W *= Valid;
 	Acc += float4(IrrS.rgb, Shade) * W;
 	WSum += W;
@@ -122,8 +138,16 @@ float4 SampleVolumeSmooth(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 Vo
 		LinLightVis = saturate(LinVis.r);
 	}
 	float LinShade = min(saturate(LinVis.a), LinLightVis);
-	float4 Acc = float4(LinIrr.rgb, LinShade) * max(LinIrr.a, 0.0);
-	float WSum = max(LinIrr.a, 0.0);
+	float CenterLum = dot(max(LinIrr.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+	float EdgeSigma = bLumenSnapshot > 0 ? 0.22 : 0.14;
+	float4 Acc = 0;
+	float WSum = 0.0;
+	Acc = float4(LinIrr.rgb, LinShade) * max(LinIrr.a, 0.0);
+	WSum = max(LinIrr.a, 0.0);
+	if (bLumenSnapshot > 0 && WSum > 0.02)
+	{
+		return Acc / WSum;
+	}
 	float ViewDist = length(CameraWorldPos - WorldPos);
 
 	float3 Coord = saturate(UVW) * Dim - 0.5;
@@ -141,12 +165,12 @@ float4 SampleVolumeSmooth(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 Vo
 				float Wx = (x == 0) ? (1.0 - Frac.x) : Frac.x;
 				float Wy = (y == 0) ? (1.0 - Frac.y) : Frac.y;
 				float Wz = (z == 0) ? (1.0 - Frac.z) : Frac.z;
-				AccumulateVoxel(Irr, Vis, VolMin, VolSize, Dim, Base + int3(x, y, z), WorldPos, Normal, InsideEps, Wx * Wy * Wz * 0.55, Acc, WSum);
+				AccumulateVoxel(Irr, Vis, VolMin, VolSize, Dim, Base + int3(x, y, z), WorldPos, Normal, InsideEps, Wx * Wy * Wz * 0.55, CenterLum, EdgeSigma, Acc, WSum);
 			}
 		}
 	}
 
-	float NearBoost = 1.0 - saturate((ViewDist - 80.0) / 400.0);
+	float NearBoost = 1.0 - saturate((ViewDist - 50.0) / 280.0);
 	float FilterCm = max(VoxelSize * lerp(1.8, 3.6, saturate(FilterStrength)), lerp(12.0, 28.0, saturate(FilterStrength)));
 	int Step = clamp(int(round(FilterCm / max(VoxelSize, 1.0))), 1, 3);
 	{
@@ -168,7 +192,7 @@ float4 SampleVolumeSmooth(Texture3D Irr, Texture3D Vis, float3 VolMin, float3 Vo
 					int3 C = int3(round(Center + float3(x, y, z) * float(Step)));
 					float3 DeltaCm = (float3(C) - Center) * VoxelCm;
 					float W = exp(-dot(DeltaCm, DeltaCm) / Sigma2) * lerp(0.25, 0.45, NearBoost);
-					AccumulateVoxel(Irr, Vis, VolMin, VolSize, Dim, C, WorldPos, Normal, InsideEps, W, Acc, WSum);
+					AccumulateVoxel(Irr, Vis, VolMin, VolSize, Dim, C, WorldPos, Normal, InsideEps, W, CenterLum, EdgeSigma, Acc, WSum);
 				}
 			}
 		}
@@ -383,7 +407,67 @@ float4 SampleDetailSlot(uint Slot, float3 WorldPos, float3 OffsetDir)
 	{
 		return SampleVolumeOrFlipped(DetailIrradiance2, DetailVisibility2, DetailWorldMin[2].xyz, max(DetailWorldSize[2].xyz, 1.0), DetailDimensions[2].xyz, WorldPos, OffsetDir);
 	}
-	return SampleVolumeOrFlipped(DetailIrradiance3, DetailVisibility3, DetailWorldMin[3].xyz, max(DetailWorldSize[3].xyz, 1.0), DetailDimensions[3].xyz, WorldPos, OffsetDir);
+	if (Slot == 3)
+	{
+		return SampleVolumeOrFlipped(DetailIrradiance3, DetailVisibility3, DetailWorldMin[3].xyz, max(DetailWorldSize[3].xyz, 1.0), DetailDimensions[3].xyz, WorldPos, OffsetDir);
+	}
+	if (Slot == 4)
+	{
+		return SampleVolumeOrFlipped(DetailIrradiance4, DetailVisibility4, DetailWorldMin[4].xyz, max(DetailWorldSize[4].xyz, 1.0), DetailDimensions[4].xyz, WorldPos, OffsetDir);
+	}
+	if (Slot == 5)
+	{
+		return SampleVolumeOrFlipped(DetailIrradiance5, DetailVisibility5, DetailWorldMin[5].xyz, max(DetailWorldSize[5].xyz, 1.0), DetailDimensions[5].xyz, WorldPos, OffsetDir);
+	}
+	if (Slot == 6)
+	{
+		return SampleVolumeOrFlipped(DetailIrradiance6, DetailVisibility6, DetailWorldMin[6].xyz, max(DetailWorldSize[6].xyz, 1.0), DetailDimensions[6].xyz, WorldPos, OffsetDir);
+	}
+	return SampleVolumeOrFlipped(DetailIrradiance7, DetailVisibility7, DetailWorldMin[7].xyz, max(DetailWorldSize[7].xyz, 1.0), DetailDimensions[7].xyz, WorldPos, OffsetDir);
+}
+
+float VolumeDensity(float3 Size, float3 Dim)
+{
+	float3 VoxelCm = max(Size, 1.0) / max(Dim, 1.0);
+	float Worst = max(max(VoxelCm.x, VoxelCm.y), VoxelCm.z);
+	return 1.0 / max(Worst, 0.5);
+}
+
+void ApplyVolumeLayer(inout float4 Result, inout float ResultDensity, inout float EdgeFade, inout bool bHave, float4 S, float Cover, float Density, float Intensity)
+{
+	EdgeFade = max(EdgeFade, Cover);
+	if (!VolumeSampleValid(S) || Cover <= 1e-4)
+	{
+		return;
+	}
+	S.rgb *= max(Intensity, 0.0);
+	if (!bHave)
+	{
+		Result = S;
+		ResultDensity = Density;
+		bHave = true;
+		return;
+	}
+	if (Density >= ResultDensity * 1.02)
+	{
+		// Finer bake: its interior fully replaces the coarser field.
+		Result.rgb = lerp(Result.rgb, S.rgb, Cover);
+		Result.a = lerp(Result.a, min(Result.a, S.a), Cover);
+		ResultDensity = lerp(ResultDensity, Density, Cover);
+	}
+	else
+	{
+		// Same or coarser: fill holes only. Do not average RGB (that looked like fighting).
+		if (!VolumeSampleValid(Result))
+		{
+			Result = S;
+			ResultDensity = Density;
+		}
+		else
+		{
+			Result.a = min(Result.a, lerp(Result.a, S.a, Cover * 0.5));
+		}
+	}
 }
 
 [numthreads(8, 8, 1)]
@@ -471,93 +555,144 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float3 Indirect = 0;
 	float AO = 1.0;
+	float EdgeFade = 1.0;
 	bool bUsedFallbackLights = false;
 
 	if (bHasVolume > 0)
 	{
-		float4 Acc = 0;
-		float Wsum = 0.0;
+		float4 VolumeSample = 0;
+		float ResultDensity = 0.0;
+		bool bHave = false;
+		EdgeFade = 0.0;
 
-		float ParentW = BoxCrossFadeWeight(WorldPos, VolumeWorldMin, VolumeWorldMin + VolumeWorldSize, max(RegionFadeCm, 1.0));
-		if (ParentW > 1e-4)
+		float ParentLip = min(max(RegionFadeCm, 12.0), 48.0);
+		float ParentCover = BoxInsideWeight(WorldPos, VolumeWorldMin, VolumeWorldMin + VolumeWorldSize, ParentLip);
+		float ParentW = BoxCrossFadeWeight(WorldPos, VolumeWorldMin, VolumeWorldMin + VolumeWorldSize, ParentLip);
+		if (VolumeMixMode == 0)
 		{
-			float4 ParentSample = SampleVolumeOrFlipped(IrradianceVolume, VisibilityVolume, VolumeWorldMin, VolumeWorldSize, VolumeDimensions, WorldPos, OffsetDir);
-			if (VolumeSampleValid(ParentSample))
+			if (ParentW > 1e-4)
 			{
-				// Intensity Scale is brightness only. Do not scale occupancy.
-				Acc.rgb += ParentSample.rgb * (max(VolumeIntensity, 0.0) * ParentW);
-				Acc.a += ParentSample.a * ParentW;
-				Wsum += ParentW;
+				float4 ParentSample = SampleVolumeOrFlipped(IrradianceVolume, VisibilityVolume, VolumeWorldMin, VolumeWorldSize, VolumeDimensions, WorldPos, OffsetDir);
+				ApplyVolumeLayer(VolumeSample, ResultDensity, EdgeFade, bHave, ParentSample, ParentCover, VolumeDensity(VolumeWorldSize, VolumeDimensions), VolumeIntensity);
+			}
+			else
+			{
+				EdgeFade = max(EdgeFade, ParentCover);
+			}
+
+			// Other parents first, then detail volumes, so the denser overlay wins last.
+			[unroll]
+			for (uint pass = 0; pass < 2; pass++)
+			{
+				[unroll]
+				for (uint d = 0; d < 8; d++)
+				{
+					if (d >= DetailCount)
+					{
+						break;
+					}
+					float Kind = DetailWorldSize[d].w;
+					if (pass == 0 && Kind > 0.5)
+					{
+						continue;
+					}
+					if (pass == 1 && Kind <= 0.5)
+					{
+						continue;
+					}
+					float FadeCm = max(DetailWorldMin[d].w, 1.0);
+					float3 SlotMin = DetailWorldMin[d].xyz;
+					float3 SlotSize = max(DetailWorldSize[d].xyz, 1.0);
+					float Cover = BoxInsideWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm);
+					if (Cover <= 1e-4)
+					{
+						continue;
+					}
+					float4 SlotSample = SampleDetailSlot(d, WorldPos, OffsetDir);
+					ApplyVolumeLayer(VolumeSample, ResultDensity, EdgeFade, bHave, SlotSample, Cover, VolumeDensity(SlotSize, DetailDimensions[d].xyz), DetailDimensions[d].w);
+				}
 			}
 		}
-
-		// Other parent volumes (kind 0): weighted average with this parent.
-		[unroll]
-		for (uint d = 0; d < 4; d++)
+		else
 		{
-			if (d >= DetailCount)
+			float4 Acc = 0;
+			float Wsum = 0.0;
+			EdgeFade = ParentCover;
+			if (ParentW > 1e-4)
 			{
-				break;
+				float4 ParentSample = SampleVolumeOrFlipped(IrradianceVolume, VisibilityVolume, VolumeWorldMin, VolumeWorldSize, VolumeDimensions, WorldPos, OffsetDir);
+				if (VolumeSampleValid(ParentSample))
+				{
+					Acc.rgb += ParentSample.rgb * (max(VolumeIntensity, 0.0) * ParentW);
+					Acc.a += ParentSample.a * ParentW;
+					Wsum += ParentW;
+				}
 			}
-			if (DetailWorldSize[d].w > 0.5)
+			[unroll]
+			for (uint d = 0; d < 8; d++)
 			{
-				continue;
+				if (d >= DetailCount)
+				{
+					break;
+				}
+				if (DetailWorldSize[d].w > 0.5)
+				{
+					continue;
+				}
+				float FadeCm = max(DetailWorldMin[d].w, 1.0);
+				float3 SlotMin = DetailWorldMin[d].xyz;
+				float3 SlotSize = max(DetailWorldSize[d].xyz, 1.0);
+				float W = BoxCrossFadeWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm);
+				EdgeFade = max(EdgeFade, BoxInsideWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm));
+				if (W <= 1e-4)
+				{
+					continue;
+				}
+				float4 SlotSample = SampleDetailSlot(d, WorldPos, OffsetDir);
+				if (!VolumeSampleValid(SlotSample))
+				{
+					continue;
+				}
+				Acc.rgb += SlotSample.rgb * (max(DetailDimensions[d].w, 0.0) * W);
+				Acc.a += SlotSample.a * W;
+				Wsum += W;
 			}
-			float FadeCm = max(DetailWorldMin[d].w, 1.0);
-			float3 SlotMin = DetailWorldMin[d].xyz;
-			float3 SlotSize = max(DetailWorldSize[d].xyz, 1.0);
-			float W = BoxCrossFadeWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm);
-			if (W <= 1e-4)
+			VolumeSample = (Wsum > 1e-4) ? (Acc / Wsum) : 0;
+			[unroll]
+			for (uint d = 0; d < 8; d++)
 			{
-				continue;
+				if (d >= DetailCount)
+				{
+					break;
+				}
+				if (DetailWorldSize[d].w <= 0.5)
+				{
+					continue;
+				}
+				float FadeCm = max(DetailWorldMin[d].w, 1.0);
+				float3 SlotMin = DetailWorldMin[d].xyz;
+				float3 SlotSize = max(DetailWorldSize[d].xyz, 1.0);
+				float W = BoxInsideWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm);
+				EdgeFade = max(EdgeFade, W);
+				if (W <= 1e-4)
+				{
+					continue;
+				}
+				float4 SlotSample = SampleDetailSlot(d, WorldPos, OffsetDir);
+				if (!VolumeSampleValid(SlotSample))
+				{
+					continue;
+				}
+				if (!VolumeSampleValid(VolumeSample))
+				{
+					VolumeSample = SlotSample;
+					VolumeSample.rgb *= max(DetailDimensions[d].w, 0.0);
+					continue;
+				}
+				float Amt = saturate(W) * saturate(DetailDimensions[d].w);
+				VolumeSample.rgb = lerp(VolumeSample.rgb, SlotSample.rgb * max(DetailDimensions[d].w, 0.0), Amt);
+				VolumeSample.a = lerp(VolumeSample.a, min(VolumeSample.a, saturate(SlotSample.a)), Amt);
 			}
-			float4 SlotSample = SampleDetailSlot(d, WorldPos, OffsetDir);
-			if (!VolumeSampleValid(SlotSample))
-			{
-				continue;
-			}
-			Acc.rgb += SlotSample.rgb * (max(DetailDimensions[d].w, 0.0) * W);
-			Acc.a += SlotSample.a * W;
-			Wsum += W;
-		}
-
-		float4 VolumeSample = (Wsum > 1e-4) ? (Acc / Wsum) : 0;
-
-		// Detail volumes (kind 1): keep parent color. Only deepen occupancy
-		// where the detail bake is darker. Intensity Scale is overlay strength.
-		[unroll]
-		for (uint d = 0; d < 4; d++)
-		{
-			if (d >= DetailCount)
-			{
-				break;
-			}
-			if (DetailWorldSize[d].w <= 0.5)
-			{
-				continue;
-			}
-			float FadeCm = max(DetailWorldMin[d].w, 1.0);
-			float3 SlotMin = DetailWorldMin[d].xyz;
-			float3 SlotSize = max(DetailWorldSize[d].xyz, 1.0);
-			float W = BoxInsideWeight(WorldPos, SlotMin, SlotMin + SlotSize, FadeCm);
-			if (W <= 1e-4)
-			{
-				continue;
-			}
-			float4 SlotSample = SampleDetailSlot(d, WorldPos, OffsetDir);
-			if (!VolumeSampleValid(SlotSample))
-			{
-				continue;
-			}
-			if (!VolumeSampleValid(VolumeSample))
-			{
-				VolumeSample = SlotSample;
-				VolumeSample.rgb *= max(DetailDimensions[d].w, 0.0);
-				continue;
-			}
-			float Amt = saturate(W) * saturate(DetailDimensions[d].w);
-			float DetailAO = saturate(SlotSample.a);
-			VolumeSample.a = lerp(VolumeSample.a, min(VolumeSample.a, DetailAO), Amt);
 		}
 
 		if (VolumeSampleValid(VolumeSample))
@@ -565,7 +700,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			Indirect = VolumeSample.rgb;
 			AO = saturate(VolumeSample.a);
 		}
-		else
+		else if (bLumenSnapshot == 0)
 		{
 			bUsedFallbackLights = true;
 			[unroll]
@@ -584,7 +719,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 		}
 	}
-	else
+	else if (bLumenSnapshot == 0)
 	{
 		bUsedFallbackLights = true;
 		[unroll]
@@ -603,43 +738,47 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	// Unreal lamps stay in SceneColor. Beacons are not deferred lights, so they
-	// must be added on top of the bake or the box looks empty until recapture.
 	Indirect = clamp(Indirect, 0.0, 8.0);
-	if (!bUsedFallbackLights)
-	{
-		[loop]
-		for (uint i = 0; i < LightCount; i++)
-		{
-			if (LightDirType[i].w < 3.5)
-			{
-				continue;
-			}
-			float3 L;
-			float Atten = LightAttenuation(WorldPos, i, L);
-			if (Atten <= 1e-5)
-			{
-				continue;
-			}
-			float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
-			Indirect += LightColorSpot[i].rgb * Atten * Wrap * lerp(0.2, 1.0, saturate(AO));
-		}
-		Indirect = clamp(Indirect, 0.0, 16.0);
-	}
 	Indirect *= BlockKeep;
-	// Dim occupancy too. lerp(1, AO, Keep) pushed AO to 1 inside the box, which on
-	// Lowest is the baked-shadow channel and made the block brighter than the room.
 	AO *= BlockKeep;
-	if (bAmbientEnable > 0 && AmbientIntensity > 1e-6)
+	if (bLumenSnapshot == 0)
 	{
-		float3 Ambient = ColorCorrectAmbient(bHasAmbientHDRI > 0 ? SampleAmbientHDRI(Normal) : 1.0);
-		Ambient *= AmbientIntensity;
-		float IndirectLum = dot(Indirect, float3(0.2126, 0.7152, 0.0722));
-		float Fill = lerp(1.0, saturate(1.0 - IndirectLum * 3.0), AmbientShadowFill);
-		Fill *= lerp(0.88, 1.0, AO);
-		Indirect += Ambient * Fill;
-		Indirect = clamp(Indirect, 0.0, 16.0);
+		if (!bUsedFallbackLights)
+		{
+			[loop]
+			for (uint i = 0; i < LightCount; i++)
+			{
+				if (LightDirType[i].w < 3.5)
+				{
+					continue;
+				}
+				float3 L;
+				float Atten = LightAttenuation(WorldPos, i, L);
+				if (Atten <= 1e-5)
+				{
+					continue;
+				}
+				float Wrap = saturate(dot(Normal, L) * 0.35 + 0.65);
+				Indirect += LightColorSpot[i].rgb * Atten * Wrap * lerp(0.2, 1.0, saturate(AO));
+			}
+			Indirect = clamp(Indirect, 0.0, 16.0);
+		}
+		if (bAmbientEnable > 0 && AmbientIntensity > 1e-6)
+		{
+			float3 Ambient = ColorCorrectAmbient(bHasAmbientHDRI > 0 ? SampleAmbientHDRI(Normal) : 1.0);
+			Ambient *= AmbientIntensity;
+			float IndirectLum = dot(Indirect, float3(0.2126, 0.7152, 0.0722));
+			float Fill = lerp(1.0, saturate(1.0 - IndirectLum * 3.0), AmbientShadowFill);
+			Fill *= lerp(0.88, 1.0, AO);
+			Indirect += Ambient * Fill;
+			Indirect = clamp(Indirect, 0.0, 16.0);
+		}
 	}
-	// Alpha = baked LightVis (occupancy channel for Lowest/Cached shadows), not contact AO.
+	// Alpha = occupancy, except Lumen snapshot uses inside-face fade so the box lip
+	// can lerp back to SceneColor instead of showing clamped edge voxels.
+	if (bLumenSnapshot > 0)
+	{
+		AO = EdgeFade;
+	}
 	OutIndirect[DispatchThreadId.xy] = float4(all(isfinite(Indirect)) ? Indirect : 0.0, saturate(AO));
 }

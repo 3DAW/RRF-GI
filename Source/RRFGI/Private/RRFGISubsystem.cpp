@@ -30,9 +30,13 @@ void URRFGISubsystem::RestorePendingVolumes()
 			Volumes.RemoveAtSwap(Index);
 			continue;
 		}
-		if (Volume->ResponseField && !Volume->ResponseField->HasGpuData())
+		if (Volume->ResponseField)
 		{
-			Volume->ResponseField->RestoreGpuFromSaved();
+			Volume->ResponseField->PollPendingGpuUpload();
+			if (!Volume->ResponseField->HasGpuData())
+			{
+				Volume->ResponseField->RestoreGpuFromSaved();
+			}
 		}
 	}
 
@@ -44,9 +48,13 @@ void URRFGISubsystem::RestorePendingVolumes()
 			DetailVolumes.RemoveAtSwap(Index);
 			continue;
 		}
-		if (Detail->ResponseField && !Detail->ResponseField->HasGpuData())
+		if (Detail->ResponseField)
 		{
-			Detail->ResponseField->RestoreGpuFromSaved();
+			Detail->ResponseField->PollPendingGpuUpload();
+			if (!Detail->ResponseField->HasGpuData())
+			{
+				Detail->ResponseField->RestoreGpuFromSaved();
+			}
 		}
 	}
 }

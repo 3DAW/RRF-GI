@@ -1,4 +1,5 @@
 // Copyright 2026 3DAW. All Rights Reserved.
+// Shader cache bump: 2026-08-24-keep-baked
 
 #include "/Engine/Public/Platform.ush"
 
@@ -17,6 +18,7 @@ float2 InvViewSize;
 int2 TextureSize;
 float VoxelCm;
 float FilterStrength;
+uint bLumenSnapshot;
 
 float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 {
@@ -24,6 +26,11 @@ float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
 	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
 	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
 	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+float GILum(float3 C)
+{
+	return dot(max(C, 0.0), float3(0.2126, 0.7152, 0.0722));
 }
 
 [numthreads(8, 8, 1)]
@@ -42,7 +49,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float2 UV = (float2(Pixel) + 0.5) * InvTextureSize;
 	float4 Center = IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
 	float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
-	if (DeviceZ <= 0.0 || DeviceZ >= 1.0 || !all(isfinite(Center.rgb)))
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0 || !all(isfinite(Center.rgb)) || Center.a < 0.04)
 	{
 		OutIndirect[DispatchThreadId.xy] = Center;
 		return;
@@ -62,32 +69,62 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float PixelWorld = 2.0;
 	if (NeighborZ > 0.0 && NeighborZ < 1.0)
 	{
-		PixelWorld = max(length(ReconstructWorldPosition(uint2(Pixel + int2(1, 0)), NeighborZ) - WorldPos), 0.15);
+		PixelWorld = max(length(ReconstructWorldPosition(uint2(Pixel + int2(1, 0)), NeighborZ) - WorldPos), 0.04);
 	}
 
-	float RadiusPx = clamp(1.1 * max(VoxelCm, 4.0) / PixelWorld, 1.0, 10.0);
-	float ViewDist = length(WorldPos - CameraWorldPos);
-	RadiusPx *= lerp(1.45, 1.0, saturate(ViewDist / 320.0));
-	float FlatSurfaceBoost = saturate((abs(Normal.z) - 0.18) / 0.55);
-	RadiusPx *= lerp(1.0, 1.85, FlatSurfaceBoost * saturate(FilterStrength));
-	RadiusPx *= lerp(1.0, 1.35, saturate(FilterStrength));
-	int Stride = max(int(round(RadiusPx / 2.0)), 1);
+	float CenterLum = GILum(Center.rgb);
+	float VoxelPx = clamp(max(VoxelCm, 4.0) / PixelWorld, 1.0, 80.0);
+	float GeoEdge = 0.0;
+	const int2 Cross[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+	int GeoStep = max(int(round(min(VoxelPx * 0.25, 8.0))), 2);
+	[unroll]
+	for (int n = 0; n < 4; n++)
+	{
+		int2 NP = clamp(Pixel + Cross[n] * GeoStep, int2(0, 0), TextureSize - 1);
+		float2 NUV = (float2(NP) + 0.5) * InvTextureSize;
+		float NZ = SceneDepthTexture.SampleLevel(PointClampSampler, NUV, 0).r;
+		if (NZ <= 0.0 || NZ >= 1.0)
+		{
+			GeoEdge += 1.0;
+			continue;
+		}
+		float3 NN = SceneNormalTexture.SampleLevel(PointClampSampler, NUV, 0).xyz * 2.0 - 1.0;
+		if (dot(NN, NN) < 1e-6)
+		{
+			GeoEdge += 1.0;
+			continue;
+		}
+		NN = normalize(NN);
+		float3 NPos = ReconstructWorldPosition(uint2(NP), NZ);
+		GeoEdge += 1.0 - pow(saturate(dot(Normal, NN)), 2.0);
+		GeoEdge += saturate(length(NPos - WorldPos) / max(VoxelCm * 0.45, 4.0) - 1.0);
+	}
+	GeoEdge *= 0.125;
+	float Uniform = 1.0 - saturate(GeoEdge / 0.22);
 
-	float4 Acc = Center * 0.001;
-	float WSum = 0.001;
-	float CenterLum = dot(Center.rgb, float3(0.2126, 0.7152, 0.0722));
+	float CleanAmt = saturate(max(FilterStrength, bLumenSnapshot > 0 ? 0.82 : FilterStrength));
+	float RadiusPx = clamp(VoxelPx * lerp(0.35, 0.85, Uniform), 1.0, 12.0);
+	RadiusPx *= lerp(1.0, 1.25, CleanAmt);
+	float FlatSurfaceBoost = saturate((abs(Normal.z) - 0.18) / 0.55);
+	RadiusPx *= lerp(1.0, 1.2, FlatSurfaceBoost * Uniform);
+	int Stride = clamp(int(round(RadiusPx / 4.0)), 1, 2);
+	float EdgeSigma = lerp(0.03, bLumenSnapshot > 0 ? 0.16 : 0.18, Uniform);
+	float DistSigma = max(VoxelCm * lerp(0.4, 0.9, Uniform), 5.0);
+
+	float4 Acc = Center * 0.15;
+	float WSum = 0.15;
 
 	[unroll]
-	for (int y = -2; y <= 2; y++)
+	for (int y = -3; y <= 3; y++)
 	{
 		[unroll]
-		for (int x = -2; x <= 2; x++)
+		for (int x = -3; x <= 3; x++)
 		{
 			int2 SamplePixel = clamp(Pixel + int2(x, y) * Stride, int2(0, 0), TextureSize - 1);
 			float2 SampleUV = (float2(SamplePixel) + 0.5) * InvTextureSize;
 			float4 SampleGI = IndirectTexture.SampleLevel(PointClampSampler, SampleUV, 0);
 			float SampleZ = SceneDepthTexture.SampleLevel(PointClampSampler, SampleUV, 0).r;
-			if (SampleZ <= 0.0 || SampleZ >= 1.0 || !all(isfinite(SampleGI.rgb)))
+			if (SampleZ <= 0.0 || SampleZ >= 1.0 || !all(isfinite(SampleGI.rgb)) || SampleGI.a < 0.04)
 			{
 				continue;
 			}
@@ -99,12 +136,12 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 			SampleN = normalize(SampleN);
 			float3 SamplePos = ReconstructWorldPosition(uint2(SamplePixel), SampleZ);
-			float Spatial = exp(-0.35 * float(x * x + y * y));
-			float Wn = pow(saturate(dot(Normal, SampleN)), lerp(8.0, 5.0, FlatSurfaceBoost));
-			float Wz = exp(-length(SamplePos - WorldPos) / max(VoxelCm * 1.5, 8.0));
-			float SampleLum = dot(SampleGI.rgb, float3(0.2126, 0.7152, 0.0722));
-			float Wc = exp(-abs(SampleLum - CenterLum) * lerp(2.4, 1.6, FlatSurfaceBoost));
-			float Wa = exp(-abs(SampleGI.a - Center.a) * 6.0);
+			float Spatial = exp(-0.28 * float(x * x + y * y));
+			float Wn = pow(saturate(dot(Normal, SampleN)), lerp(22.0, 10.0, Uniform));
+			float Wz = exp(-length(SamplePos - WorldPos) / DistSigma);
+			float SampleLum = GILum(SampleGI.rgb);
+			float Wc = exp(-abs(SampleLum - CenterLum) / max(EdgeSigma, 0.02));
+			float Wa = exp(-abs(SampleGI.a - Center.a) * lerp(10.0, 3.0, Uniform));
 			float W = Spatial * Wn * Wz * Wc * Wa;
 			Acc += SampleGI * W;
 			WSum += W;
@@ -112,6 +149,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	float4 Result = Acc / max(WSum, 1e-5);
+	Result.rgb = lerp(Center.rgb, Result.rgb, lerp(0.35, 1.0, Uniform * CleanAmt + (1.0 - Uniform) * 0.2));
 	Result.rgb = clamp(Result.rgb, 0.0, 16.0);
 	Result.a = saturate(Result.a);
 	OutIndirect[DispatchThreadId.xy] = all(isfinite(Result.rgb)) ? Result : Center;

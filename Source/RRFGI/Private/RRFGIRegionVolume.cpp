@@ -23,20 +23,21 @@ namespace
 {
 	void RRFGIPrepareDetailBake(FRRFGIBakeSettings& Settings, const FBox& Box)
 	{
+		const int32 ParentRes = FMath::Max(Settings.Resolution, 8);
 		const FVector Size = Box.GetSize();
 		const float MaxCm = FMath::Max3(
 			FMath::Abs(static_cast<float>(Size.X)),
 			FMath::Abs(static_cast<float>(Size.Y)),
 			FMath::Abs(static_cast<float>(Size.Z)));
-		// ~2.25 cm cells in the small box — denser than the room, same 160^3 cap.
-		const int32 DimFromSize = FMath::Clamp(FMath::RoundToInt(MaxCm / 2.25f), 64, RRFGI_MAX_GPU_VOLUME_DIM);
-		Settings.Resolution = FMath::Max(Settings.Resolution, DimFromSize);
+		// Denser than the parent: at least 2x requested cells, or ~1.5 cm in this box.
+		const int32 DimFromSize = FMath::Clamp(FMath::RoundToInt(MaxCm / 1.5f), 64, RRFGI_MAX_SNAPSHOT_DIM);
+		Settings.Resolution = FMath::Clamp(FMath::Max(ParentRes * 2, DimFromSize), 64, RRFGI_MAX_SNAPSHOT_DIM);
 		if (Settings.MonteCarloSamples < 32)
 		{
 			Settings.MonteCarloSamples = 32;
 		}
-		Settings.bSurfaceVoxelsOnly = true;
-		Settings.SurfaceShellCm = FMath::Clamp(Settings.SurfaceShellCm * 0.5f, 8.0f, 12.0f);
+		Settings.bSurfaceVoxelsOnly = false;
+		Settings.SurfaceShellCm = FMath::Clamp(Settings.SurfaceShellCm, 8.0f, 24.0f);
 	}
 
 	void RRFGIInitRegionBrush(AVolume* Volume, const FColor& Color)
@@ -135,17 +136,21 @@ void ARRFGIRegionVolume::Destroyed()
 #if WITH_EDITOR
 void ARRFGIRegionVolume::EnsureDefaultBrush()
 {
+	if (GetBrushComponent() && GetBrushComponent()->Brush)
+	{
+		return;
+	}
 	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
 	{
 		return;
 	}
 
 	UWorld* World = GetWorld();
-	if (!World || World->bIsTearingDown)
+	if (!World || World->bIsTearingDown || World->WorldType != EWorldType::Editor)
 	{
 		return;
 	}
-	if (!GetBrushComponent())
+	if (!GetBrushComponent() || HasAnyFlags(RF_NeedPostLoad | RF_NeedPostLoadSubobjects | RF_BeginDestroyed))
 	{
 		return;
 	}
@@ -159,7 +164,7 @@ void ARRFGIRegionVolume::EnsureDefaultBrush()
 	UCubeBuilder* Builder = NewObject<UCubeBuilder>();
 	BrushBuilder = DuplicateObject<UBrushBuilder>(Builder, this);
 	Builder->Build(World, this);
-	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0)
+	if (Brush && Brush->Polys && Brush->Polys->Element.Num() > 0 && GetBrushComponent()->Brush == Brush)
 	{
 		FBSPOps::csgPrepMovingBrush(this);
 	}
@@ -186,15 +191,19 @@ ARRFGIDetailVolume::ARRFGIDetailVolume()
 
 bool ARRFGIDetailVolume::ShouldTickIfViewportsOnly() const
 {
-	return ResponseField && (ResponseField->HasPendingPreview() || !ResponseField->HasGpuData());
+	return ResponseField && (ResponseField->HasPendingPreview() || ResponseField->HasPendingGpuUpload() || !ResponseField->HasGpuData());
 }
 
 void ARRFGIDetailVolume::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (ResponseField && !ResponseField->HasGpuData())
+	if (ResponseField)
 	{
-		ResponseField->RestoreGpuFromSaved();
+		ResponseField->PollPendingGpuUpload();
+		if (!ResponseField->HasGpuData())
+		{
+			ResponseField->RestoreGpuFromSaved();
+		}
 	}
 	RefreshStatus();
 #if WITH_EDITOR
@@ -216,6 +225,14 @@ void ARRFGIDetailVolume::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 
 void ARRFGIDetailVolume::RefreshStatus()
 {
+	if (ResponseField)
+	{
+		const int32 Actual = ResponseField->GetResolution().X;
+		if (Actual > 0 && (ResponseField->HasGpuData() || ResponseField->HasSavedBake()))
+		{
+			BakeSettings.BakedGrid = RRFGIBakedGridLabel(BakeSettings.Resolution, Actual);
+		}
+	}
 	if (ResponseField && ResponseField->HasSavedBake())
 	{
 		const float Mb = ResponseField->GetSavedBlobBytes() / (1024.0f * 1024.0f);
@@ -263,6 +280,8 @@ void ARRFGIDetailVolume::CaptureFallbackField()
 			Settings.AOFalloff = Parent->BakeSettings.AOFalloff;
 			Settings.bIncludeSky = Parent->BakeSettings.bIncludeSky;
 			Settings.bIncludeEmissive = Parent->BakeSettings.bIncludeEmissive;
+			Settings.BakeSource = Parent->BakeSettings.BakeSource;
+			Settings.Resolution = FMath::Max(Settings.Resolution, Parent->BakeSettings.Resolution);
 		}
 	}
 
@@ -271,7 +290,8 @@ void ARRFGIDetailVolume::CaptureFallbackField()
 	ResponseField->SetIntensityScale(IntensityScale);
 	Modify();
 	ResponseField->Modify();
-	ResponseField->CaptureFallbackField(Box, Settings, PreviewSettings);
+	ResponseField->CaptureFallbackField(Box, Settings, PreviewSettings, true);
+	BakeSettings.BakedGrid = RRFGIBakedGridLabel(Settings.Resolution, ResponseField->GetResolution().X);
 	RefreshStatus();
 	UE_LOG(LogRRFGIRegion, Display, TEXT("RRF-GI captured detail field on %s."), *GetName());
 }
@@ -328,7 +348,7 @@ void ARRFGIDetailVolume::CaptureFromParent(const ARRFGIVolume& Parent)
 	}
 
 	FRRFGIBakeSettings Settings = Parent.BakeSettings;
-	Settings.Resolution = BakeSettings.Resolution;
+	Settings.Resolution = FMath::Max(BakeSettings.Resolution, Parent.BakeSettings.Resolution);
 	if (bOverrideQuality)
 	{
 		Settings.Quality = BakeSettings.Quality;
@@ -340,7 +360,8 @@ void ARRFGIDetailVolume::CaptureFromParent(const ARRFGIVolume& Parent)
 	ResponseField->SetIntensityScale(IntensityScale);
 	Modify();
 	ResponseField->Modify();
-	ResponseField->CaptureFallbackField(Box, Settings, PreviewSettings);
+	ResponseField->CaptureFallbackField(Box, Settings, PreviewSettings, true);
+	BakeSettings.BakedGrid = RRFGIBakedGridLabel(Settings.Resolution, ResponseField->GetResolution().X);
 	RefreshStatus();
 }
 

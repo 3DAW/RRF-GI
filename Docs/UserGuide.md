@@ -1,6 +1,6 @@
 # RRF-GI User Guide
 
-**Version 1.05** — Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
+**Version 1.06** — Radiance Response Field global illumination for **Unreal Engine 5.8** (Windows 64-bit, deferred renderer).
 
 This guide explains what the plugin adds, how it works, and how to install, bake, and ship it in a project.
 
@@ -27,6 +27,8 @@ Typical use: interiors and authored spaces where you want stable bounced light t
 |---|---|
 | **RRFGI Volume actor** | Placeable volume that owns one GI field. |
 | **GPU bake** | Occupancy-based Monte Carlo capture on the GPU. |
+| **Lumen Snapshot** | Freeze Lumen-lit SceneColor into the volume (static GI). |
+| **Multi-volume combine** | Several parent volumes and detail volumes stack; finer cells replace coarser ones. |
 | **Store GI** | Serializes the dense bake into the volume actor in the level. Packaged games load it from there. |
 | **Runtime evaluate** | Reconstructs indirect light from the stored field, current GBuffer, and scene lights. |
 | **Albedo composite** | Mixes GI with scene color while keeping material texture color. |
@@ -118,7 +120,7 @@ Recommended first setup:
 2. Drop it in the level.
 3. Scale / move the brush so it fully encloses the interior (room, apartment, building). Do not leave the default tiny cube.
 
-Place one volume per authored space. Overlapping volumes add together; keep them non-overlapping for the cleanest look.
+Place one volume per authored space, or several overlapping volumes — they **combine**. The denser bake replaces the coarser one inside its box. Set **Volume Mix** to **Combine** (default) or **Average**.
 
 The bake grid is always a cube of voxels fitted to the brush. A slab such as 2400×2400×1200 used to stretch those voxels in XY and look blocky compared to a 1200 cube. Capture now keeps the short-axis cell size, so that slab at Resolution 64 uses 128³ instead of 64³.
 
@@ -126,8 +128,9 @@ The bake grid is always a cube of voxels fitted to the brush. A slab such as 240
 
 1. Select the volume.
 2. In **Details → RRF-GI → Bake**:
-   - **Quality** = Balanced (16 rays)
-   - **Resolution** = 64 is a good start (large volumes are capped automatically so cells stay around ~20 cm)
+   - **Bake Source** = GPU, or **Lumen Snapshot** to freeze Lumen into the volume
+   - **Quality** = Balanced (16 rays) for GPU
+   - **Voxel Grid** = 256 is the default (the slider goes to 4096; capture stores at most 256³ — see **Baked Grid**)
 3. Click **Capture Fallback Field**.
 4. Wait for the editor notification and shader compile to finish.
 5. Click **Store GI**.
@@ -159,7 +162,7 @@ These helpers refine one parent **RRFGI Volume**. They do not replace it and the
 
 | Actor | Use |
 |---|---|
-| **RRFGI Detail Volume** | Higher-res bake that **deepens shadows** in the same area (parent color stays). Recapture the parent after placing it, or click Capture on the detail actor. Status shows whether it has a bake. |
+| **RRFGI Detail Volume** | Denser bake that overlays the parent GI inside its box (finer cells win). Recapture the detail actor after the parent. Status shows whether it has a bake. |
 | **RRFGI Block Volume** | Dims evaluated GI inside the box. **Amount** (0–1) and **Fade (cm)** control the hole. Ambient fill still applies. Leave **Cut Bake** off if you want bounce to travel through; turn it on only to exclude that space from the bake. |
 | **RRFGI Beacon Volume** | Box emitter. Color / intensity update live. Recapture the parent so bounce from the beacon is stored in the field. |
 
@@ -293,3 +296,14 @@ If a packaged build has no GI, the usual cause is that **Store GI** was never cl
 - Issues: https://github.com/3DAW/RRF-GI/issues
 - This guide: `Docs/UserGuide.md`
 - Short setup: `Docs/QuickStart.md`
+
+---
+
+## 14. Version 1.06
+
+- Multiple parent volumes and detail volumes combine. **Volume Mix**: Combine (finer replaces coarser) or Average.
+- **Bake Source → Lumen Snapshot** freezes Lumen-lit SceneColor into the volume.
+- Detail volumes bake denser than the parent and overlay full GI.
+- Editor HUD shows Lumen online/offline and the Outliner name of the volume the camera is inside (`r.RRFGI.EditorHud 0` hides it).
+- Voxel Grid slider to 4096; dense store max remains 256³. **Baked Grid** shows the captured size.
+- Duplicating a volume assigns a new bake id so the original store is not shared or wiped.

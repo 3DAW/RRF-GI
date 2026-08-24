@@ -1,0 +1,45 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+RWStructuredBuffer<uint> Occupancy;
+float3 VolumeWorldMin;
+float3 VolumeWorldSize;
+int3 OccupancyDim;
+float4 BlockMin[8];
+float4 BlockMax[8];
+uint BlockCount;
+
+int OccupancyIndex(int3 C)
+{
+	C = clamp(C, int3(0, 0, 0), OccupancyDim - 1);
+	return C.x + C.y * OccupancyDim.x + C.z * OccupancyDim.x * OccupancyDim.y;
+}
+
+[numthreads(4, 4, 4)]
+void MaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(OccupancyDim)))
+	{
+		return;
+	}
+	if (BlockCount == 0)
+	{
+		return;
+	}
+
+	float3 World = VolumeWorldMin + (float3(DispatchThreadId) + 0.5) / float3(OccupancyDim) * max(VolumeWorldSize, 1.0);
+	[unroll]
+	for (uint i = 0; i < 8; i++)
+	{
+		if (i >= BlockCount)
+		{
+			break;
+		}
+		if (all(World >= BlockMin[i].xyz) && all(World <= BlockMax[i].xyz))
+		{
+			Occupancy[OccupancyIndex(int3(DispatchThreadId))] = 0;
+			return;
+		}
+	}
+}

@@ -1,0 +1,11 @@
+RRF-GI checkpoint 2026-08-24-fab-1.06
+
+Fab store pack for Unreal Engine 5.8. Version 106 / 1.06.
+Zip: RRFGI_UE5.8_v1.06.zip (root folder RRFGI/)
+
+Includes: Lumen Snapshot bake, multi-volume Combine mix, denser detail overlays,
+editor HUD, Voxel Grid UI to 4096 with 256³ store cap, duplicate bake-id isolation.
+
+Do not use this to overwrite frozen release/1.05.
+
+Restore plugin source: copy RRFGI/* over the project plugin, then rebuild Project_GIEditor.

@@ -1,0 +1,267 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D SceneDepthTexture;
+Texture2D SceneNormalTexture;
+Texture2D IndirectTexture;
+SamplerState PointClampSampler;
+RWTexture2D<float4> OutIndirect;
+
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
+float2 InvTextureSize;
+float2 ViewRectMin;
+float2 InvViewSize;
+int2 TextureSize;
+int Step;
+float PhiNormal;
+float PhiDepth;
+float PhiColor;
+float3 CameraWorldPos;
+uint DenoiseMethod;
+float SigmaSpatial;
+float SigmaRange;
+int SearchRadius;
+int PatchRadius;
+float WaveletThreshold;
+float Strength;
+
+float3 ReconstructWorldPosition(uint2 PixelCoord, float DeviceZ)
+{
+	float2 ScreenUV = (float2(PixelCoord) + 0.5 - ViewRectMin) * InvViewSize;
+	float2 ClipXY = ScreenUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float4 Translated = mul(float4(ClipXY, DeviceZ, 1.0), ClipToTranslatedWorld);
+	return Translated.xyz / max(Translated.w, 1e-6) - PreViewTranslation;
+}
+
+float4 LoadGI(int2 Pixel)
+{
+	float2 UV = (float2(clamp(Pixel, int2(0, 0), TextureSize - 1)) + 0.5) * InvTextureSize;
+	return IndirectTexture.SampleLevel(PointClampSampler, UV, 0);
+}
+
+bool LoadGuide(int2 Pixel, out float3 Normal, out float3 WorldPos, out float DeviceZ)
+{
+	float2 UV = (float2(clamp(Pixel, int2(0, 0), TextureSize - 1)) + 0.5) * InvTextureSize;
+	DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, UV, 0).r;
+	if (DeviceZ <= 0.0 || DeviceZ >= 1.0)
+	{
+		Normal = 0;
+		WorldPos = 0;
+		return false;
+	}
+	Normal = SceneNormalTexture.SampleLevel(PointClampSampler, UV, 0).xyz * 2.0 - 1.0;
+	if (dot(Normal, Normal) < 1e-6)
+	{
+		WorldPos = 0;
+		return false;
+	}
+	Normal = normalize(Normal);
+	WorldPos = ReconstructWorldPosition(uint2(Pixel), DeviceZ);
+	return true;
+}
+
+float GuideWeight(float3 CenterN, float3 CenterPos, float3 SampleN, float3 SamplePos)
+{
+	float Wn = pow(saturate(dot(CenterN, SampleN)), max(PhiNormal, 1.0));
+	float Wz = exp(-length(SamplePos - CenterPos) / max(PhiDepth * 80.0, 1.0));
+	return Wn * Wz;
+}
+
+float4 FilterATrous(int2 Pixel, float4 Center, float3 CenterN, float3 CenterPos)
+{
+	const float Kernel[5] = { 0.0625, 0.25, 0.375, 0.25, 0.0625 };
+	float CenterLum = dot(Center.rgb, float3(0.2126, 0.7152, 0.0722));
+	int Stride = max(Step, 1);
+	float ViewDist = length(CenterPos - CameraWorldPos);
+	if (ViewDist < 140.0)
+	{
+		Stride = min(Stride, 2);
+	}
+
+	float4 Acc = 0;
+	float WSum = 0;
+	[unroll]
+	for (int y = -2; y <= 2; y++)
+	{
+		[unroll]
+		for (int x = -2; x <= 2; x++)
+		{
+			int2 SamplePixel = Pixel + int2(x, y) * Stride;
+			float3 SampleN;
+			float3 SamplePos;
+			float SampleZ;
+			if (!LoadGuide(SamplePixel, SampleN, SamplePos, SampleZ))
+			{
+				continue;
+			}
+			float4 SampleGI = LoadGI(SamplePixel);
+			if (!all(isfinite(SampleGI.rgb)))
+			{
+				continue;
+			}
+			float Wk = Kernel[x + 2] * Kernel[y + 2];
+			float SampleLum = dot(SampleGI.rgb, float3(0.2126, 0.7152, 0.0722));
+			float Wc = exp(-abs(SampleLum - CenterLum) / max(PhiColor, 0.05));
+			float Wao = exp(-abs(SampleGI.a - Center.a) * 4.0);
+			float W = Wk * GuideWeight(CenterN, CenterPos, SampleN, SamplePos) * Wc * Wao;
+			Acc += SampleGI * W;
+			WSum += W;
+		}
+	}
+	return WSum > 1e-5 ? Acc / WSum : Center;
+}
+
+float4 FilterBilateral(int2 Pixel, float4 Center, float3 CenterN, float3 CenterPos)
+{
+	int Radius = clamp(int(round(SigmaSpatial * 1.6)), 1, 4);
+	float Sp2 = 2.0 * max(SigmaSpatial, 0.5) * max(SigmaSpatial, 0.5);
+	float Sr2 = 2.0 * max(SigmaRange, 0.02) * max(SigmaRange, 0.02);
+	float4 Acc = 0;
+	float WSum = 0;
+	[loop]
+	for (int y = -Radius; y <= Radius; y++)
+	{
+		[loop]
+		for (int x = -Radius; x <= Radius; x++)
+		{
+			int2 SamplePixel = Pixel + int2(x, y);
+			float3 SampleN;
+			float3 SamplePos;
+			float SampleZ;
+			if (!LoadGuide(SamplePixel, SampleN, SamplePos, SampleZ))
+			{
+				continue;
+			}
+			float4 SampleGI = LoadGI(SamplePixel);
+			if (!all(isfinite(SampleGI.rgb)))
+			{
+				continue;
+			}
+			float Spatial = exp(-float(x * x + y * y) / Sp2);
+			float3 Delta = SampleGI.rgb - Center.rgb;
+			float Range = exp(-dot(Delta, Delta) / Sr2);
+			float W = Spatial * Range * GuideWeight(CenterN, CenterPos, SampleN, SamplePos);
+			Acc += SampleGI * W;
+			WSum += W;
+		}
+	}
+	return WSum > 1e-5 ? Acc / WSum : Center;
+}
+
+float PatchDistance(int2 CenterPixel, int2 OtherPixel, int Patch)
+{
+	float Dist2 = 0;
+	int Count = 0;
+	[loop]
+	for (int py = -Patch; py <= Patch; py++)
+	{
+		[loop]
+		for (int px = -Patch; px <= Patch; px++)
+		{
+			float4 A = LoadGI(CenterPixel + int2(px, py));
+			float4 B = LoadGI(OtherPixel + int2(px, py));
+			float3 D = A.rgb - B.rgb;
+			Dist2 += dot(D, D);
+			Count += 1;
+		}
+	}
+	return Dist2 / max(float(Count), 1.0);
+}
+
+float4 FilterNLM(int2 Pixel, float4 Center, float3 CenterN, float3 CenterPos)
+{
+	int Search = clamp(SearchRadius, 1, 5);
+	int Patch = clamp(PatchRadius, 1, 2);
+	float H = max(SigmaRange, 0.02);
+	float H2 = H * H;
+	float4 Acc = 0;
+	float WSum = 0;
+	[loop]
+	for (int y = -Search; y <= Search; y++)
+	{
+		[loop]
+		for (int x = -Search; x <= Search; x++)
+		{
+			int2 SamplePixel = Pixel + int2(x, y);
+			float3 SampleN;
+			float3 SamplePos;
+			float SampleZ;
+			if (!LoadGuide(SamplePixel, SampleN, SamplePos, SampleZ))
+			{
+				continue;
+			}
+			float4 SampleGI = LoadGI(SamplePixel);
+			if (!all(isfinite(SampleGI.rgb)))
+			{
+				continue;
+			}
+			float Dist2 = PatchDistance(Pixel, SamplePixel, Patch);
+			float W = exp(-Dist2 / H2) * GuideWeight(CenterN, CenterPos, SampleN, SamplePos);
+			Acc += SampleGI * W;
+			WSum += W;
+		}
+	}
+	return WSum > 1e-5 ? Acc / WSum : Center;
+}
+
+float4 FilterWavelet(int2 Pixel, float4 Center, float3 CenterN, float3 CenterPos)
+{
+	float4 Smooth = FilterATrous(Pixel, Center, CenterN, CenterPos);
+	float4 Detail = Center - Smooth;
+	float Mag = length(Detail.rgb);
+	float T = max(WaveletThreshold, 0.0) * float(max(Step, 1));
+	float Shrink = Mag > T ? (Mag - T) / max(Mag, 1e-4) : 0.0;
+	float4 Result = Smooth + Detail * Shrink;
+	Result.a = saturate(Smooth.a);
+	return Result;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(TextureSize)))
+	{
+		return;
+	}
+	if (any(DispatchThreadId.xy < uint2(ViewRectMin)) || any((float2(DispatchThreadId.xy) + 0.5 - ViewRectMin) * InvViewSize >= 1.0))
+	{
+		return;
+	}
+
+	int2 Pixel = int2(DispatchThreadId.xy);
+	float4 Center = LoadGI(Pixel);
+	float3 CenterN;
+	float3 CenterPos;
+	float DeviceZ;
+	if (!LoadGuide(Pixel, CenterN, CenterPos, DeviceZ) || !all(isfinite(Center.rgb)))
+	{
+		OutIndirect[DispatchThreadId.xy] = float4(0, 0, 0, 1);
+		return;
+	}
+
+	float4 Filtered = Center;
+	if (DenoiseMethod == 1)
+	{
+		Filtered = FilterBilateral(Pixel, Center, CenterN, CenterPos);
+	}
+	else if (DenoiseMethod == 2)
+	{
+		Filtered = FilterNLM(Pixel, Center, CenterN, CenterPos);
+	}
+	else if (DenoiseMethod == 3)
+	{
+		Filtered = FilterWavelet(Pixel, Center, CenterN, CenterPos);
+	}
+	else
+	{
+		Filtered = FilterATrous(Pixel, Center, CenterN, CenterPos);
+	}
+
+	float4 Result = lerp(Center, Filtered, saturate(Strength));
+	// Keep occupancy / contact darker than the spatial filter so GI denoise
+	// does not lift furniture shadows toward the lit floor.
+	Result.a = min(saturate(Center.a), saturate(Result.a));
+	OutIndirect[DispatchThreadId.xy] = all(isfinite(Result.rgb)) ? Result : Center;
+}

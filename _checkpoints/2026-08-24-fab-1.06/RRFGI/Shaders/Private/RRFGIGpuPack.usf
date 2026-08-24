@@ -1,0 +1,56 @@
+// Copyright 2026 3DAW. All Rights Reserved.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D IrradianceVolume;
+Texture3D VisibilityVolume;
+RWStructuredBuffer<uint> OutCount;
+RWStructuredBuffer<uint4> OutVoxels;
+int3 VolumeDim;
+uint MaxVoxels;
+uint PackStride;
+
+uint2 PackHalf4(float4 Value)
+{
+	return uint2(
+		f32tof16(Value.x) | (f32tof16(Value.y) << 16),
+		f32tof16(Value.z) | (f32tof16(Value.w) << 16));
+}
+
+[numthreads(4, 4, 4)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(VolumeDim)))
+	{
+		return;
+	}
+
+	int3 Voxel = int3(DispatchThreadId);
+	if (PackStride > 1 && (
+		(uint(Voxel.x) % PackStride) != 0 ||
+		(uint(Voxel.y) % PackStride) != 0 ||
+		(uint(Voxel.z) % PackStride) != 0))
+	{
+		return;
+	}
+
+	float4 Irradiance = IrradianceVolume.Load(int4(Voxel, 0));
+	if (Irradiance.a < 0.5)
+	{
+		return;
+	}
+
+	uint Slot;
+	InterlockedAdd(OutCount[0], 1, Slot);
+	if (Slot >= MaxVoxels)
+	{
+		return;
+	}
+
+	float4 Visibility = VisibilityVolume.Load(int4(Voxel, 0));
+	uint2 IrrPacked = PackHalf4(Irradiance);
+	uint2 VisPacked = PackHalf4(Visibility);
+	uint Index = uint(Voxel.x + Voxel.y * VolumeDim.x + Voxel.z * VolumeDim.x * VolumeDim.y);
+	OutVoxels[Slot * 2 + 0] = uint4(Index, IrrPacked.x, IrrPacked.y, VisPacked.x);
+	OutVoxels[Slot * 2 + 1] = uint4(VisPacked.y, 0, 0, 0);
+}
